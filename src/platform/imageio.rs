@@ -9,8 +9,8 @@ use crate::error::{PicasaError, Result};
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_core_foundation::{
-    CFArray, CFBoolean, CFDictionary, CFMutableData, CFNumber, CFRetained, CFString, CFType, CFURL,
-    CGPoint, CGRect, CGSize,
+    CFArray, CFBoolean, CFDictionary, CFMutableData, CFMutableDictionary, CFNumber, CFRetained,
+    CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataConsumer,
@@ -34,9 +34,9 @@ use objc2_image_io::{
     kCGImagePropertyHasAlpha, kCGImagePropertyIPTCByline, kCGImagePropertyIPTCKeywords,
     kCGImagePropertyIPTCObjectName, kCGImagePropertyOrientation, kCGImagePropertyPixelHeight,
     kCGImagePropertyPixelWidth, kCGImagePropertyTIFFArtist, kCGImagePropertyTIFFDateTime,
-    kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel, kCGImagePropertyTIFFOrientation,
-    kCGImagePropertyTIFFResolutionUnit, kCGImagePropertyTIFFSoftware,
-    kCGImagePropertyTIFFXResolution, kCGImagePropertyTIFFYResolution,
+    kCGImagePropertyTIFFDictionary, kCGImagePropertyTIFFMake, kCGImagePropertyTIFFModel,
+    kCGImagePropertyTIFFOrientation, kCGImagePropertyTIFFResolutionUnit,
+    kCGImagePropertyTIFFSoftware, kCGImagePropertyTIFFXResolution, kCGImagePropertyTIFFYResolution,
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailFromImageIfAbsent,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
 };
@@ -655,7 +655,48 @@ pub fn render_viewport_patch(
     }
 }
 
-/// 导出为 JPG / PNG，可选去除 EXIF 等元信息，并尽量保留 HDR GainMap。
+/// 从源文件复制元数据属性字典用于导出，返回可写副本；同时把方向校正为 1
+/// （导出的像素来自已转正/已编辑的 `CGImage`）并清理过期的尺寸/文件大小字段。
+fn export_metadata_properties(
+    source_path: Option<&Path>,
+) -> Option<CFRetained<CFMutableDictionary<CFType, CFType>>> {
+    let src = source_path?;
+    let src_url = cf_url(src).ok()?;
+    let src_source = unsafe { CGImageSource::with_url(&src_url, None) }?;
+    let raw = unsafe { src_source.properties_at_index(0, None) }?;
+    let raw: CFRetained<CfMap> = unsafe { CFRetained::cast_unchecked(raw) };
+    let copy = unsafe { CFMutableDictionary::new_copy(None, 0, Some(raw.as_ref())) }?;
+    let props: CFRetained<CFMutableDictionary<CFType, CFType>> =
+        unsafe { CFRetained::cast_unchecked(copy) };
+    let one = CFNumber::new_i32(1);
+    let orientation_key: &CFString = unsafe { &kCGImagePropertyOrientation };
+    props.set(orientation_key.as_ref(), one.as_ref());
+    // TIFF 子字典里通常也带 Orientation，单独复制并改为 1。
+    if let Some(tiff) = get_map(&raw, "{TIFF}")
+        && let Some(tiff_copy) =
+            unsafe { CFMutableDictionary::new_copy(None, 0, Some(tiff.as_ref())) }
+    {
+        let tiff_mut: CFRetained<CFMutableDictionary<CFType, CFType>> =
+            unsafe { CFRetained::cast_unchecked(tiff_copy) };
+        let tiff_orientation_key: &CFString = unsafe { &kCGImagePropertyTIFFOrientation };
+        tiff_mut.set(tiff_orientation_key.as_ref(), one.as_ref());
+        let tiff_key: &CFString = unsafe { &kCGImagePropertyTIFFDictionary };
+        props.set(tiff_key.as_ref(), tiff_mut.as_ref());
+    }
+    for key in [
+        unsafe { &kCGImagePropertyPixelWidth },
+        unsafe { &kCGImagePropertyPixelHeight },
+        unsafe { &kCGImagePropertyDepth },
+        unsafe { &kCGImagePropertyFileSize },
+        unsafe { &kCGImagePropertyHasAlpha },
+    ] {
+        props.remove(key.as_ref());
+    }
+    Some(props)
+}
+
+/// 导出为 JPG / PNG，可选去除 EXIF 等元信息。
+/// 始终编码传入的 `image`（即当前显示/编辑后的结果），源文件只用于复制元数据。
 pub fn export_image(
     image: &CGImage,
     dest: &Path,
@@ -673,30 +714,82 @@ pub fn export_image(
             .unwrap_or("public.png"),
     };
     let dest_type = CFString::from_static_str(type_id);
+    let quality = CFNumber::new_f64(opts.quality);
+    let quality_key: &CFString = unsafe { &kCGImageDestinationLossyCompressionQuality };
+    // 先读取元数据再创建目标：覆盖保存（dest == source）时不会先截断源文件。
+    let preserved = if opts.strip_metadata {
+        None
+    } else {
+        export_metadata_properties(source_path)
+    };
     let dest_obj = unsafe { CGImageDestination::with_url(&url, &dest_type, 1, None) }
         .ok_or_else(|| PicasaError::Edit(format!("无法创建导出目标：{}", dest.display())))?;
-
-    let quality = CFNumber::new_f64(opts.quality);
-    let props = options(&[(
-        unsafe { &kCGImageDestinationLossyCompressionQuality },
-        quality.as_ref(),
-    )]);
-    let mut preserved = false;
-    if !opts.strip_metadata
-        && let Some(src) = source_path
-        && let Ok(src_url) = cf_url(src)
-        && let Some(src_source) = unsafe { CGImageSource::with_url(&src_url, None) }
-    {
-        unsafe { dest_obj.add_image_from_source(&src_source, 0, Some(&props)) };
-        preserved = true;
-    }
-    if !preserved {
-        unsafe { dest_obj.add_image(image, Some(&props)) };
+    match preserved {
+        Some(props) => {
+            props.set(quality_key.as_ref(), quality.as_ref());
+            unsafe { dest_obj.add_image(image, Some(props.as_opaque())) };
+        }
+        None => {
+            let props = options(&[(
+                unsafe { &kCGImageDestinationLossyCompressionQuality },
+                quality.as_ref(),
+            )]);
+            unsafe { dest_obj.add_image(image, Some(&props)) };
+        }
     }
     if !unsafe { dest_obj.finalize() } {
         return Err(PicasaError::Edit("图像导出失败".into()));
     }
     Ok(())
+}
+
+/// 将图像（通常是懒解码的裁剪子图）一次性渲染为独立的 RGBA 位图，
+/// 供后台线程预先生成编辑结果，后续导出与高清补丁无需再次解码源文件。
+pub fn materialize_image(image: &CFRetained<CGImage>) -> CFRetained<CGImage> {
+    let (width, height) = image_size(image);
+    let (w, h) = (width.max(1), height.max(1));
+    let Some(space) = CGColorSpace::new_device_rgb() else {
+        return image.clone();
+    };
+    let Some(ctx) = (unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            w,
+            h,
+            8,
+            w * 4,
+            Some(&space),
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    }) else {
+        return image.clone();
+    };
+    unsafe {
+        CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::None);
+        CGContext::draw_image(
+            Some(&ctx),
+            CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)),
+            Some(image),
+        );
+        CGBitmapContextCreateImage(Some(&ctx)).unwrap_or_else(|| image.clone())
+    }
+}
+
+/// 按图片像素坐标（左上原点）裁剪出子图；直接复用原 `CGImage`，不立即解码像素。
+pub fn crop_subimage(
+    image: &CFRetained<CGImage>,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Option<CFRetained<CGImage>> {
+    let (iw, ih) = image_size(image);
+    let x = x.round().clamp(0.0, (iw.saturating_sub(1)) as f64);
+    let y = y.round().clamp(0.0, (ih.saturating_sub(1)) as f64);
+    let w = w.round().clamp(1.0, (iw as f64 - x).max(1.0));
+    let h = h.round().clamp(1.0, (ih as f64 - y).max(1.0));
+    let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
+    unsafe { CGImage::with_image_in_rect(Some(image), rect) }
 }
 
 fn ut_type_for_extension(ext: &str) -> Option<&'static str> {
@@ -2051,5 +2144,97 @@ mod tests {
             px[0] < 40 && px[1] < 40 && px[2] > 200,
             "top crop after rotate-left should be blue: {px:?}"
         );
+    }
+
+    #[test]
+    fn export_uses_edited_image_and_resets_orientation() {
+        use crate::domain::edit::{ExportFormat, ExportOptions};
+        let space = CGColorSpace::new_device_rgb().expect("rgb");
+        let solid = |w: usize, h: usize, r: f64, g: f64, b: f64| -> CFRetained<CGImage> {
+            let ctx = unsafe {
+                CGBitmapContextCreate(
+                    std::ptr::null_mut(),
+                    w,
+                    h,
+                    8,
+                    w * 4,
+                    Some(&space),
+                    CGImageAlphaInfo::PremultipliedLast.0,
+                )
+            }
+            .expect("ctx");
+            unsafe {
+                CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, 1.0);
+                CGContext::fill_rect(
+                    Some(&ctx),
+                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(w as f64, h as f64)),
+                );
+                CGBitmapContextCreateImage(Some(&ctx))
+            }
+            .expect("img")
+        };
+        let src = temp_file("export_src.jpg");
+        let blue = solid(4, 4, 0.0, 0.0, 1.0);
+        export_image(
+            &blue,
+            &src,
+            &ExportOptions {
+                format: ExportFormat::Jpg,
+                ..Default::default()
+            },
+            None,
+        )
+        .expect("write src");
+        write_orientation(&src, 6).expect("orientation");
+        let red = solid(2, 2, 1.0, 0.0, 0.0);
+        let dest = temp_file("export_dest.jpg");
+        export_image(
+            &red,
+            &dest,
+            &ExportOptions {
+                format: ExportFormat::Jpg,
+                ..Default::default()
+            },
+            Some(&src),
+        )
+        .expect("export");
+        let loaded = load_image(&dest).expect("load exported");
+        assert_eq!(
+            (loaded.info.pixel_width, loaded.info.pixel_height),
+            (2, 2),
+            "exported image must be the edited image, not the source"
+        );
+        assert_eq!(
+            loaded.info.orientation, 1,
+            "exported orientation must be upright"
+        );
+        let check = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                2,
+                2,
+                8,
+                8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("check");
+        unsafe {
+            CGContext::draw_image(
+                Some(&check),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(2.0, 2.0)),
+                Some(&loaded.image),
+            );
+        }
+        let data =
+            unsafe { objc2_core_graphics::CGBitmapContextGetData(Some(&check)) } as *const u8;
+        let px = unsafe { std::slice::from_raw_parts(data, 16) };
+        assert!(
+            px[0] > 180 && px[1] < 80 && px[2] < 80,
+            "pixel should be red: {px:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&dest);
     }
 }

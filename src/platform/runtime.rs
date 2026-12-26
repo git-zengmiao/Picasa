@@ -243,6 +243,7 @@ define_class!(
             }
         }
 
+
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             self.ivars().runtime.borrow().force_save_prefs();
@@ -319,6 +320,7 @@ define_class!(
     }
 
     impl PicasaAppDelegate {
+
         #[unsafe(method(menuAction:))]
         fn menu_action(&self, sender: &AnyObject) {
             let tag: isize = if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
@@ -881,6 +883,29 @@ impl PicasaAppDelegate {
         let result = self.ivars().runtime.borrow_mut().finish_crop(backing);
         match result {
             Ok(applied) => {
+                if applied {
+                    let job = {
+                        let mut rt = self.ivars().runtime.borrow_mut();
+                        if rt.lazy_edited_image {
+                            rt.lazy_edited_image = false;
+                            rt.collection.current_path().and_then(|path| {
+                                rt.decoded
+                                    .as_ref()
+                                    .map(|d| (path, rt.detail_generation, d.image.clone()))
+                            })
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((path, generation, image)) = job {
+                        async_tasks::materialize_edited(
+                            &self.ivars().tasks,
+                            path,
+                            generation,
+                            async_tasks::SendImage(image),
+                        );
+                    }
+                }
                 self.reapply_layout();
                 // 退出裁剪后不突然弹出操作提示，等下一次交互再淡入。
                 self.ivars().runtime.borrow_mut().hints_alpha = 0.0;
@@ -1677,6 +1702,28 @@ impl PicasaAppDelegate {
                         self.set_status("已拷贝对象到剪贴板");
                     }
                 }
+                Ok(Payload::EditedImage {
+                    path,
+                    generation,
+                    image,
+                }) => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.detail_generation == generation
+                        && rt.collection.current_path().as_deref() == Some(path.as_path())
+                        && let Some(decoded) = rt.decoded.as_mut()
+                    {
+                        decoded.image = image.0;
+                        rt.lazy_edited_image = false;
+                    }
+                }
+                Ok(Payload::Exported { path }) => {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+                    let prefix = self.ui_text("已导出：", "已匯出：", "Exported: ");
+                    self.set_status(&format!("{prefix}{name}"));
+                }
                 Err(e) => {
                     if e.is_empty() {
                         continue;
@@ -1693,6 +1740,8 @@ impl PicasaAppDelegate {
                         rt.patch_failed = true;
                     } else if e.contains("文字识别") || e.contains("Vision") {
                         self.show_ocr_toast(&e);
+                    } else if e.starts_with("导出失败") {
+                        dialog::show_error(&e);
                     }
                     self.set_status(&e);
                 }
@@ -2959,9 +3008,15 @@ impl PicasaAppDelegate {
                         strip_metadata: cmd == Command::ExportStripExif,
                         ..Default::default()
                     };
-                    if let Err(e) = imageio::export_image(&img, &dest, &opts, source.as_deref()) {
-                        dialog::show_error(&format!("导出失败：{e}"));
-                    }
+                    let msg = self.ui_text("正在导出…", "正在匯出…", "Exporting…");
+                    self.set_status(msg);
+                    async_tasks::export_image_task(
+                        &self.ivars().tasks,
+                        async_tasks::SendImage(img),
+                        dest,
+                        opts,
+                        source,
+                    );
                 }
             }
             Command::Delete | Command::DeleteSilent => {
@@ -3242,9 +3297,15 @@ impl PicasaAppDelegate {
                         overwrite: true,
                         ..Default::default()
                     };
-                    if let Err(e) = imageio::export_image(&img, &dest, &opts, Some(&dest)) {
-                        dialog::show_error(&format!("覆盖保存失败：{e}"));
-                    }
+                    let msg = self.ui_text("正在保存…", "正在儲存…", "Saving…");
+                    self.set_status(msg);
+                    async_tasks::export_image_task(
+                        &self.ivars().tasks,
+                        async_tasks::SendImage(img),
+                        dest.clone(),
+                        opts,
+                        Some(dest),
+                    );
                 }
             }
             Command::CopyImage => {

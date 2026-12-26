@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 
+use crate::domain::edit::ExportOptions;
 use crate::platform::imageio::DecodedImage;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,6 +46,15 @@ pub enum Payload {
         generation: u64,
         image: SendImage,
     },
+    /// 后台把懒裁剪的编辑结果物化为独立全分辨率位图。
+    EditedImage {
+        path: PathBuf,
+        /// 请求时的编辑代数，用于丢弃再次编辑/切图后才返回的过期结果。
+        generation: u64,
+        image: SendImage,
+    },
+    /// 后台导出完成。
+    Exported { path: PathBuf },
     /// 当前视口的高清补丁（原图区域，1:1 屏幕像素渲染）。
     Viewport {
         path: PathBuf,
@@ -224,6 +234,46 @@ pub fn viewport_patch(
                 None => Err(format!("高清补丁渲染失败：{}", path.display())),
             },
         ]
+    });
+}
+
+/// 后台把懒裁剪的编辑结果物化为独立位图，供后续导出/高清补丁快速使用。
+pub fn materialize_edited(queue: &TaskQueue, path: PathBuf, generation: u64, image: SendImage) {
+    spawn_batch(queue, move || {
+        let materialized = crate::platform::imageio::materialize_image(&image.0);
+        vec![Ok(Payload::EditedImage {
+            path,
+            generation,
+            image: SendImage(materialized),
+        })]
+    });
+}
+
+/// 后台导出图片（编码大图时保持界面可交互）。
+pub fn export_image_task(
+    queue: &TaskQueue,
+    image: SendImage,
+    dest: PathBuf,
+    opts: ExportOptions,
+    source_path: Option<PathBuf>,
+) {
+    spawn_batch(queue, move || {
+        // 覆盖保存（dest 与源文件相同）时，若传入的仍是懒裁剪子图，必须先渲染成独立
+        // 位图：创建导出目标会截断源文件，懒子图的像素可能还没从该文件解码出来。
+        let owned = if source_path.as_deref() == Some(dest.as_path()) {
+            crate::platform::imageio::materialize_image(&image.0)
+        } else {
+            image.0.clone()
+        };
+        vec![match crate::platform::imageio::export_image(
+            &owned,
+            &dest,
+            &opts,
+            source_path.as_deref(),
+        ) {
+            Ok(()) => Ok(Payload::Exported { path: dest }),
+            Err(e) => Err(format!("导出失败：{e}")),
+        }]
     });
 }
 

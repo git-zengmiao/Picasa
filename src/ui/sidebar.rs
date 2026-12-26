@@ -22,6 +22,43 @@ use crate::config::{Language, Preferences};
 use crate::platform::imageio::is_browsable_image;
 use crate::ui::scroll::{make_flipped_view, scroll_to};
 
+/// Finder 风格的本地化目录名：带 `.localized` 标记的目录（如 ~/Pictures、~/Downloads）
+/// 优先使用标记文件里的自定义名称；空标记文件代表系统标准目录，按当前界面语言映射。
+pub fn localized_folder_name(dir: &Path, lang: Language) -> String {
+    let raw = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+    let Ok(content) = std::fs::read(dir.join(".localized")) else {
+        return raw;
+    };
+    let custom = String::from_utf8_lossy(&content).trim().to_string();
+    if !custom.is_empty() {
+        return custom;
+    }
+    let (sc, tc, en) = match raw.as_str() {
+        "Applications" => ("应用程序", "應用程式", "Applications"),
+        "Desktop" => ("桌面", "桌面", "Desktop"),
+        "Documents" => ("文稿", "文件", "Documents"),
+        "Downloads" => ("下载", "下載", "Downloads"),
+        "Library" => ("资源库", "資源庫", "Library"),
+        "Movies" => ("影片", "影片", "Movies"),
+        "Music" => ("音乐", "音樂", "Music"),
+        "Pictures" => ("图片", "圖片", "Pictures"),
+        "Public" => ("公共", "公用", "Public"),
+        "System" => ("系统", "系統", "System"),
+        "Users" => ("用户", "使用者", "Users"),
+        "Volumes" => ("宗卷", "卷宗", "Volumes"),
+        _ => return raw,
+    };
+    match lang {
+        Language::SimplifiedChinese => sc,
+        Language::TraditionalChinese => tc,
+        Language::English => en,
+    }
+    .to_string()
+}
+
 /// 左侧边栏宽度（点）。画布与底部缩略图栏从该偏移之后开始。
 pub const SIDEBAR_WIDTH: f64 = 264.0;
 /// 侧栏行按钮 tag 基线，需高于设置项 tag 区间（SETTING_TAG_BASE = 20_000）。
@@ -345,10 +382,7 @@ impl<'a> Builder<'a> {
         if self.rows.len() > 1200 || self.rendered >= MAX_TREE_ROWS || depth > 12 {
             return true;
         }
-        let name = dir
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| dir.to_string_lossy().into_owned());
+        let name = localized_folder_name(dir, self.lang);
         let indent = PAD_X + depth as f64 * 12.0;
         let is_open = force_expanded || expanded.contains(dir);
         let is_current = current_folder.is_some_and(|c| c == dir);
@@ -639,10 +673,7 @@ pub fn build_sidebar(
             break;
         }
         let path = PathBuf::from(raw);
-        let name = path
-            .file_name()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| raw.clone());
+        let name = localized_folder_name(&path, b.lang);
         if path.is_dir() {
             b.row(
                 SidebarAction::OpenRecentFolder(path),
@@ -749,5 +780,52 @@ mod tests {
         assert_eq!(file_row_state(&missing), FileRowState::Missing);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn localized_folder_names_follow_localized_marker_and_language() {
+        let root = std::env::temp_dir().join(format!(
+            "picasa_localized_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let pictures = root.join("Pictures");
+        std::fs::create_dir_all(&pictures).expect("mkdir");
+        // 无 .localized 标记：保持物理名称（Finder 行为）。
+        assert_eq!(
+            localized_folder_name(&pictures, Language::SimplifiedChinese),
+            "Pictures"
+        );
+        std::fs::write(pictures.join(".localized"), b"").expect("marker");
+        assert_eq!(
+            localized_folder_name(&pictures, Language::SimplifiedChinese),
+            "图片"
+        );
+        assert_eq!(
+            localized_folder_name(&pictures, Language::TraditionalChinese),
+            "圖片"
+        );
+        assert_eq!(
+            localized_folder_name(&pictures, Language::English),
+            "Pictures"
+        );
+        // 标记文件带自定义名称时优先使用其内容。
+        std::fs::write(pictures.join(".localized"), "我的照片").expect("custom");
+        assert_eq!(
+            localized_folder_name(&pictures, Language::SimplifiedChinese),
+            "我的照片"
+        );
+        std::fs::write(pictures.join(".localized"), "").expect("reset");
+        let downloads = root.join("Downloads");
+        std::fs::create_dir_all(&downloads).expect("mkdir");
+        std::fs::write(downloads.join(".localized"), b"").expect("marker");
+        assert_eq!(
+            localized_folder_name(&downloads, Language::SimplifiedChinese),
+            "下载"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -101,6 +101,8 @@ pub struct Runtime {
     pub detail_requested: bool,
     /// 当前显示图像是否经过编辑（细节代理需从内存图像生成而非磁盘）。
     pub edited_since_load: bool,
+    /// 当前 `decoded.image` 是懒裁剪子图，尚未在后台物化为独立位图。
+    pub lazy_edited_image: bool,
     /// 细节代理请求代数：切换图片或编辑后递增，用于丢弃过期的后台结果。
     pub detail_generation: u64,
     /// 临时缩放形态覆盖（不写盘）；`None` 时采用 `prefs.zoom_mode`。
@@ -176,6 +178,7 @@ impl Runtime {
             last_prefs_save: Cell::new(None),
             detail_requested: false,
             edited_since_load: false,
+            lazy_edited_image: false,
             detail_generation: 0,
             zoom_override: None,
             free_zoom: None,
@@ -204,6 +207,7 @@ impl Runtime {
     pub fn reset_for_new_image(&mut self) {
         self.zoom_override = None;
         self.free_zoom = None;
+        self.lazy_edited_image = false;
         self.clear_crop_state();
         self.clear_hd();
     }
@@ -286,7 +290,7 @@ impl Runtime {
                 let new_crop = compose_crop(self.edit.crop, selection, image_px);
                 let previous = self.edit.crop;
                 self.edit.crop = Some(new_crop);
-                if let Err(e) = self.apply_edit_to_decoded() {
+                if let Err(e) = self.apply_crop_to_decoded(selection) {
                     self.edit.crop = previous;
                     return Err(e);
                 }
@@ -498,6 +502,50 @@ impl Runtime {
             decoded.info.pixel_height = h as u32;
         }
         self.edited_since_load = true;
+        self.lazy_edited_image = false;
+        self.detail_requested = false;
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.clear_hd();
+        self.needs_redraw = true;
+        Ok(())
+    }
+
+    /// 仅裁剪当前已解码/已编辑的图像：全分辨率层用懒子图（瞬间完成），
+    /// 显示代理直接从现有显示代理裁剪，避免在「完成」时重新渲染整张超大图。
+    fn apply_crop_to_decoded(&mut self, selection: CropRect) -> Result<()> {
+        let Some(decoded) = self.decoded.as_mut() else {
+            return Ok(());
+        };
+        let old_w = decoded.info.pixel_width as f64;
+        let old_h = decoded.info.pixel_height as f64;
+        if old_w <= 0.0 || old_h <= 0.0 {
+            return Ok(());
+        }
+        let x = selection.x.round().clamp(0.0, (old_w - 1.0).max(0.0));
+        let y = selection.y.round().clamp(0.0, (old_h - 1.0).max(0.0));
+        let w = selection.width.round().clamp(1.0, (old_w - x).max(1.0));
+        let h = selection.height.round().clamp(1.0, (old_h - y).max(1.0));
+        let full_crop = imageio::crop_subimage(&decoded.image, x, y, w, h)
+            .ok_or_else(|| PicasaError::Edit("裁剪图像失败".into()))?;
+        let (dw, dh) = imageio::image_size(&decoded.display);
+        let sx = dw as f64 / old_w;
+        let sy = dh as f64 / old_h;
+        let dx = (x * sx).round().clamp(0.0, dw.saturating_sub(1) as f64);
+        let dy = (y * sy).round().clamp(0.0, dh.saturating_sub(1) as f64);
+        let cw = (w * sx).round().clamp(1.0, (dw as f64 - dx).max(1.0));
+        let ch = (h * sy).round().clamp(1.0, (dh as f64 - dy).max(1.0));
+        let display_crop = imageio::crop_subimage(&decoded.display, dx, dy, cw, ch)
+            .unwrap_or_else(|| decoded.display.clone());
+        let new_w = w.round().max(1.0) as usize;
+        let new_h = h.round().max(1.0) as usize;
+        decoded.image = full_crop;
+        decoded.display = display_crop;
+        decoded.detail = None;
+        decoded.detail_px = imageio::detail_proxy_max_pixel(new_w, new_h);
+        decoded.info.pixel_width = new_w as u32;
+        decoded.info.pixel_height = new_h as u32;
+        self.edited_since_load = true;
+        self.lazy_edited_image = true;
         self.detail_requested = false;
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.clear_hd();
@@ -893,6 +941,121 @@ mod tests {
         rt.pan(30.0, 25.0);
         assert_eq!(rt.layout.image.x, -70.0);
         assert_eq!(rt.layout.image.y, 50.0);
+    }
+
+    #[test]
+    fn finish_crop_uses_lazy_subimage_and_keeps_pixels() {
+        use crate::domain::image_info::ImageInfo;
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+            CGImageAlphaInfo, CGInterpolationQuality,
+        };
+        let space = CGColorSpace::new_device_rgb().expect("rgb");
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                4,
+                4,
+                8,
+                16,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("ctx");
+        unsafe {
+            // 左半绿色、右半蓝色。
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 1.0, 0.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(0.0, 0.0),
+                    objc2_core_foundation::CGSize::new(2.0, 4.0),
+                ),
+            );
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 0.0, 1.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(2.0, 0.0),
+                    objc2_core_foundation::CGSize::new(2.0, 4.0),
+                ),
+            );
+        }
+        let img = unsafe { CGBitmapContextCreateImage(Some(&ctx)) }.expect("img");
+        let mut rt = laid_out_runtime(
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+        );
+        rt.decoded = Some(DecodedImage {
+            image: img.clone(),
+            display: img.clone(),
+            detail: None,
+            detail_px: None,
+            info: ImageInfo {
+                pixel_width: 4,
+                pixel_height: 4,
+                ..Default::default()
+            },
+            frame_count: 1,
+            animated: false,
+        });
+        rt.crop_active = true;
+        rt.crop_rect = Some(CropRect {
+            x: 2.0,
+            y: 1.0,
+            width: 2.0,
+            height: 2.0,
+        });
+        let applied = rt.finish_crop(2.0).expect("finish crop");
+        assert!(applied);
+        assert_eq!(
+            rt.edit.crop,
+            Some(CropRect {
+                x: 2.0,
+                y: 1.0,
+                width: 2.0,
+                height: 2.0
+            })
+        );
+        assert!(rt.lazy_edited_image);
+        let decoded = rt.decoded.as_ref().expect("decoded");
+        assert_eq!(
+            (decoded.info.pixel_width, decoded.info.pixel_height),
+            (2, 2)
+        );
+        assert_eq!(imageio::image_size(&decoded.display), (2, 2));
+        // 校验懒裁剪结果确实是右侧蓝色区域。
+        let check = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                2,
+                2,
+                8,
+                8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("check");
+        unsafe {
+            CGContext::set_interpolation_quality(Some(&check), CGInterpolationQuality::None);
+            CGContext::draw_image(
+                Some(&check),
+                objc2_core_foundation::CGRect::new(
+                    objc2_core_foundation::CGPoint::new(0.0, 0.0),
+                    objc2_core_foundation::CGSize::new(2.0, 2.0),
+                ),
+                Some(&decoded.image),
+            );
+        }
+        let data =
+            unsafe { objc2_core_graphics::CGBitmapContextGetData(Some(&check)) } as *const u8;
+        let px = unsafe { std::slice::from_raw_parts(data, 16) };
+        assert!(
+            px[0] < 40 && px[2] > 200,
+            "cropped pixels should be blue: {px:?}"
+        );
     }
 
     #[test]
