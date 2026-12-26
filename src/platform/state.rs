@@ -15,7 +15,9 @@ use objc2_core_graphics::CGImage;
 use crate::config::Preferences;
 use crate::domain::cache::ImageCache;
 use crate::domain::collection::{Collection, Filter, ImageEntry};
-use crate::domain::edit::EditState;
+use crate::domain::edit::{
+    CropDrag, CropRect, EditState, compose_crop, full_crop_rect, is_full_crop,
+};
 use crate::domain::image_info::ColorTag;
 use crate::domain::sort::SortKey;
 use crate::domain::zoom::{LayoutResult, Rect, ZoomMode, compute_layout, zoom_around};
@@ -76,9 +78,19 @@ pub struct Runtime {
     /// 本次按下后的累计拖动距离（超过阈值才视为拖拽，过滤触控板点击抖动）。
     pub drag_distance: f64,
     pub drag_window_origin: Option<(f64, f64)>,
+    /// 是否处于裁剪编辑模式（模态：显示四角调节柄与取消/完成浮层）。
     pub crop_active: bool,
-    pub crop_start: Option<(f64, f64)>,
-    pub crop_preview: Option<crate::domain::edit::CropRect>,
+    /// 当前裁剪选区（以当前显示图的像素为坐标）。
+    pub crop_rect: Option<CropRect>,
+    /// 裁剪模式下正在进行的拖拽（调整角点 / 移动选区 / 平移图片）。
+    pub crop_drag: Option<CropDrag>,
+    /// 进入裁剪前的缩放状态与图片显示矩形，未做缩放/平移时取消可原样恢复。
+    pub crop_saved_view: Option<(Option<ZoomMode>, Option<f64>, Rect)>,
+    /// 裁剪期间是否发生过缩放或平移；取消时据此保留当前视野而不跳回进入前状态。
+    pub crop_view_modified: bool,
+    /// 画布顶部/底部为悬浮工具栏与裁剪浮动按钮预留的内边距（仅裁剪编辑时非零）。
+    pub layout_top_inset: f64,
+    pub layout_bottom_inset: f64,
     pub zoom_toggle_saved: Option<crate::domain::zoom::Rect>,
     pub frame_index: usize,
     pub needs_redraw: bool,
@@ -151,8 +163,12 @@ impl Runtime {
             drag_distance: 0.0,
             drag_window_origin: None,
             crop_active: false,
-            crop_start: None,
-            crop_preview: None,
+            crop_rect: None,
+            crop_drag: None,
+            crop_saved_view: None,
+            crop_view_modified: false,
+            layout_top_inset: 0.0,
+            layout_bottom_inset: 0.0,
             zoom_toggle_saved: None,
             frame_index: 0,
             needs_redraw: true,
@@ -188,7 +204,94 @@ impl Runtime {
     pub fn reset_for_new_image(&mut self) {
         self.zoom_override = None;
         self.free_zoom = None;
+        self.clear_crop_state();
         self.clear_hd();
+    }
+
+    /// 丢弃裁剪会话但保留编辑状态（切图、外部重载等场景）。
+    pub fn clear_crop_state(&mut self) {
+        self.crop_active = false;
+        self.crop_rect = None;
+        self.crop_drag = None;
+        self.crop_saved_view = None;
+        self.crop_view_modified = false;
+    }
+
+    /// 进入裁剪模式：选区初始为整张当前显示图，并记录进入前的缩放视野。
+    pub fn begin_crop(&mut self) -> bool {
+        let Some(decoded) = self.decoded.as_ref() else {
+            return false;
+        };
+        if self.crop_active {
+            return true;
+        }
+        let iw = decoded.info.pixel_width as f64;
+        let ih = decoded.info.pixel_height as f64;
+        if iw <= 0.0 || ih <= 0.0 {
+            return false;
+        }
+        self.crop_active = true;
+        self.crop_rect = Some(full_crop_rect((iw, ih)));
+        self.crop_drag = None;
+        self.crop_view_modified = false;
+        self.crop_saved_view = Some((self.zoom_override, self.free_zoom, self.layout.image));
+        self.needs_redraw = true;
+        true
+    }
+
+    /// 取消裁剪：放弃选区。裁剪期间做过缩放/平移时保留当前视野（由随后的布局
+    /// 按自由缩放延续缩放比例与视野中心，不跳回进入裁剪前）；否则恢复进入前状态。
+    /// 返回需要恢复的显示矩形（仅未修改且自由缩放时由调用方在重新布局后写回）。
+    pub fn cancel_crop(&mut self) -> Option<Rect> {
+        let saved = self.crop_saved_view.take();
+        let modified = self.crop_view_modified;
+        self.crop_active = false;
+        self.crop_rect = None;
+        self.crop_drag = None;
+        self.crop_view_modified = false;
+        self.needs_redraw = true;
+        if modified && self.zoom_override == Some(ZoomMode::Free) {
+            return None;
+        }
+        let (mode, free, image_rect) = saved?;
+        self.zoom_override = mode;
+        self.free_zoom = free;
+        let free_active = self.zoom_override == Some(ZoomMode::Free)
+            || (self.zoom_override.is_none() && self.prefs.zoom_mode == ZoomMode::Free);
+        if free_active { Some(image_rect) } else { None }
+    }
+
+    /// 完成裁剪：将选区合成进当前编辑状态并应用；选区未变化时直接退出裁剪模式。
+    pub fn finish_crop(&mut self, backing: f64) -> Result<bool> {
+        if !self.crop_active {
+            return Ok(false);
+        }
+        let Some(selection) = self.crop_rect else {
+            self.clear_crop_state();
+            return Ok(false);
+        };
+        let Some(decoded) = self.decoded.as_ref() else {
+            self.clear_crop_state();
+            return Ok(false);
+        };
+        let image_px = (
+            decoded.info.pixel_width as f64,
+            decoded.info.pixel_height as f64,
+        );
+        let mut applied = false;
+        if image_px.0 > 0.0 && image_px.1 > 0.0 && !is_full_crop(selection, image_px) {
+            let new_crop = compose_crop(self.edit.crop, selection, image_px);
+            let previous = self.edit.crop;
+            self.edit.crop = Some(new_crop);
+            if let Err(e) = self.apply_edit_to_decoded() {
+                self.edit.crop = previous;
+                return Err(e);
+            }
+            applied = true;
+        }
+        self.clear_crop_state();
+        self.set_zoom_override(ZoomMode::FitWindow, backing);
+        Ok(applied)
     }
 
     pub fn filter_from_prefs(&self) -> Filter {
@@ -502,19 +605,21 @@ impl Runtime {
         let mut window_rect = window_rect;
         // 幻灯片播放为沉浸式演示：隐藏左右栏/缩略图/工具栏，图片占满整个窗口。
         let slideshow = self.slideshow_active;
-        let left = if !slideshow && self.prefs.sidebar_visible {
+        // 裁剪编辑期间隐藏左右面板与缩略图栏，让图片与四角调节柄占据完整画布。
+        let crop_focus = self.crop_active;
+        let left = if !slideshow && !crop_focus && self.prefs.sidebar_visible {
             crate::ui::sidebar::SIDEBAR_WIDTH
         } else {
             0.0
         };
-        let right = if !slideshow && self.info_panel_visible() {
+        let right = if !slideshow && !crop_focus && self.info_panel_visible() {
             crate::ui::info_panel::INFO_PANEL_WIDTH
         } else {
             0.0
         };
         self.canvas_left = left;
         window_rect.width = (window_rect.width - left - right).max(1.0);
-        if !slideshow && self.bottom_bar_visible() {
+        if !slideshow && !crop_focus && self.bottom_bar_visible() {
             let bar_h = crate::ui::thumbnail_bar::bar_height(self.prefs.thumbnail_size);
             window_rect.height = (window_rect.height - bar_h).max(1.0);
         }
@@ -529,8 +634,24 @@ impl Runtime {
         } else {
             self.zoom_override.unwrap_or(self.prefs.zoom_mode)
         };
-        let win = Rect::new(0.0, 0.0, window_rect.width, window_rect.height);
-        let result = if !slideshow
+        // 裁剪编辑时顶部留给悬浮工具栏、底部留给「取消 / 完成」浮动按钮，
+        // 保证图片四角调节柄始终位于可点击区域、不被浮层遮挡。
+        let (top_inset, bottom_inset) = if crop_focus {
+            let top = if self.chrome_visible && self.prefs.show_toolbar {
+                crate::ui::toolbar::TOOLBAR_HEIGHT + crate::ui::toolbar::TOOLBAR_MARGIN * 2.0 + 6.0
+            } else {
+                12.0
+            };
+            (top, 86.0)
+        } else {
+            (0.0, 0.0)
+        };
+        let old_top = self.layout_top_inset;
+        let old_bottom = self.layout_bottom_inset;
+        let full_window = Rect::new(0.0, 0.0, window_rect.width, window_rect.height);
+        let avail_h = (window_rect.height - top_inset - bottom_inset).max(1.0);
+        let avail_window = Rect::new(0.0, 0.0, window_rect.width, avail_h);
+        let mut result = if !slideshow
             && active == ZoomMode::Free
             && let Some(s) = self.free_zoom
             && iw > 0.0
@@ -539,20 +660,39 @@ impl Runtime {
         {
             // 自由缩放：保持缩放比例与视野中心对应的图像位置
             let old = self.layout;
+            let old_avail_h = (old.window.height - old_top - old_bottom).max(1.0);
+            let old_center_y = old_top + old_avail_h / 2.0;
             let cx =
                 ((old.window.width / 2.0 - old.image.x) / old.image.width.max(1.0)).clamp(0.0, 1.0);
-            let cy = ((old.window.height / 2.0 - old.image.y) / old.image.height.max(1.0))
-                .clamp(0.0, 1.0);
+            let cy = ((old_center_y - old.image.y) / old.image.height.max(1.0)).clamp(0.0, 1.0);
             let w = iw * s;
             let h = ih * s;
             LayoutResult {
-                window: win,
-                image: Rect::new(win.width / 2.0 - cx * w, win.height / 2.0 - cy * h, w, h),
+                window: full_window,
+                image: Rect::new(
+                    full_window.width / 2.0 - cx * w,
+                    top_inset + avail_h / 2.0 - cy * h,
+                    w,
+                    h,
+                ),
                 zoom: s,
             }
         } else {
-            compute_layout(active, win, (iw, ih), points_per_pixel)
+            let r = compute_layout(active, avail_window, (iw, ih), points_per_pixel);
+            LayoutResult {
+                window: full_window,
+                image: Rect::new(
+                    r.image.x,
+                    r.image.y + top_inset,
+                    r.image.width,
+                    r.image.height,
+                ),
+                zoom: r.zoom,
+            }
         };
+        result.window = full_window;
+        self.layout_top_inset = top_inset;
+        self.layout_bottom_inset = bottom_inset;
         self.layout = result;
         self.clamp_pan();
         self.needs_redraw = true;
@@ -565,16 +705,21 @@ impl Runtime {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        let top = self.layout_top_inset.clamp(0.0, (h - 1.0).max(0.0));
+        let bottom = self
+            .layout_bottom_inset
+            .clamp(0.0, (h - top - 1.0).max(0.0));
+        let avail_h = (h - top - bottom).max(1.0);
         let img = &mut self.layout.image;
         if img.width <= w {
             img.x = (w - img.width) / 2.0;
         } else {
             img.x = img.x.clamp(w - img.width, 0.0);
         }
-        if img.height <= h {
-            img.y = (h - img.height) / 2.0;
+        if img.height <= avail_h {
+            img.y = top + (avail_h - img.height) / 2.0;
         } else {
-            img.y = img.y.clamp(h - img.height, 0.0);
+            img.y = img.y.clamp(h - bottom - img.height, top);
         }
     }
 
@@ -590,12 +735,20 @@ impl Runtime {
         }
         let backing = if backing > 0.0 { backing } else { 2.0 };
         let win = self.layout.window;
-        self.layout = compute_layout(
+        let top = self.layout_top_inset;
+        let bottom = self.layout_bottom_inset;
+        let avail_h = (win.height - top - bottom).max(1.0);
+        let r = compute_layout(
             mode,
-            Rect::new(0.0, 0.0, win.width, win.height),
+            Rect::new(0.0, 0.0, win.width, avail_h),
             (iw, ih),
             1.0 / backing,
         );
+        self.layout = LayoutResult {
+            window: win,
+            image: Rect::new(r.image.x, r.image.y + top, r.image.width, r.image.height),
+            zoom: r.zoom,
+        };
         self.zoom_override = Some(mode);
         self.free_zoom = None;
         self.clamp_pan();
@@ -611,11 +764,19 @@ impl Runtime {
         if iw <= 0.0 {
             return;
         }
+        let before = self.layout.image;
         let img = zoom_around(self.layout.image, anchor, factor);
         self.free_zoom = Some(img.width / iw);
         self.layout.image = img;
         self.zoom_override = Some(ZoomMode::Free);
         self.clamp_pan();
+        if self.crop_active
+            && ((self.layout.image.width - before.width).abs() > 1e-6
+                || (self.layout.image.x - before.x).abs() > 1e-6
+                || (self.layout.image.y - before.y).abs() > 1e-6)
+        {
+            self.crop_view_modified = true;
+        }
         self.needs_redraw = true;
     }
 
@@ -627,6 +788,9 @@ impl Runtime {
         let after = self.layout.image;
         let moved = (after.x - before.x).abs() > 1e-6 || (after.y - before.y).abs() > 1e-6;
         if moved {
+            if self.crop_active {
+                self.crop_view_modified = true;
+            }
             // 平移生效后统一进入自由缩放形态：后续任何布局重算（面板开关、窗口尺寸变化等）
             // 都按当前比例与中心位置保持，不再按适配窗口/实际大小重新居中复位。
             if self.zoom_override != Some(ZoomMode::Free)
@@ -725,5 +889,46 @@ mod tests {
         rt.pan(30.0, 25.0);
         assert_eq!(rt.layout.image.x, -70.0);
         assert_eq!(rt.layout.image.y, 50.0);
+    }
+
+    #[test]
+    fn cancel_crop_restores_saved_view_when_unmodified() {
+        let mut rt = laid_out_runtime(
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            Rect::new(40.0, 20.0, 320.0, 240.0),
+        );
+        rt.crop_active = true;
+        rt.crop_saved_view = Some((
+            Some(ZoomMode::Free),
+            Some(0.7),
+            Rect::new(10.0, 12.0, 280.0, 196.0),
+        ));
+        rt.crop_view_modified = false;
+        let restored = rt.cancel_crop();
+        assert_eq!(restored, Some(Rect::new(10.0, 12.0, 280.0, 196.0)));
+        assert_eq!(rt.zoom_override, Some(ZoomMode::Free));
+        assert_eq!(rt.free_zoom, Some(0.7));
+    }
+
+    #[test]
+    fn cancel_crop_keeps_view_after_zoom_or_pan() {
+        let mut rt = laid_out_runtime(
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            Rect::new(40.0, 20.0, 320.0, 240.0),
+        );
+        rt.crop_active = true;
+        rt.crop_saved_view = Some((
+            Some(ZoomMode::FitWindow),
+            None,
+            Rect::new(40.0, 20.0, 320.0, 240.0),
+        ));
+        rt.crop_view_modified = true;
+        rt.zoom_override = Some(ZoomMode::Free);
+        rt.free_zoom = Some(2.0);
+        let restored = rt.cancel_crop();
+        assert_eq!(restored, None);
+        assert_eq!(rt.zoom_override, Some(ZoomMode::Free));
+        assert_eq!(rt.free_zoom, Some(2.0));
+        assert!(!rt.crop_view_modified);
     }
 }

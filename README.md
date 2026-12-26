@@ -51,7 +51,7 @@ The interface is designed as a calm, professional workspace: a VS Code-style sid
 
 ### Editing & export
 
-- Rotate left / right, flip horizontally / vertically, and drag a crop region directly on the image.
+- Rotate left / right, flip horizontally / vertically, and crop in a modal editor: drag the corner or edge handles (with matching resize cursors on hover), scroll/pinch to zoom or drag to pan while the selection stays locked to the image, then confirm with the floating Cancel / Done buttons (Esc / Return).
 - Crop and overwrite the current file, or export as PNG, JPEG, or the original format.
 - Export with metadata preserved (default) or stripped (`Export without EXIF`).
 - Non-destructive editing state per image; the edited result is shown immediately and used by desktop pins.

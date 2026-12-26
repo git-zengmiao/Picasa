@@ -14,9 +14,9 @@ use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFontWeightSemibold, NSGraphicsContext,
-    NSImage, NSImageSymbolConfiguration, NSMenuItem, NSPanel, NSPopUpButton, NSScreen,
-    NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSCursor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFontWeightSemibold,
+    NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenuItem, NSPanel, NSPopUpButton,
+    NSScreen, NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewBoundsDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
     NSWindowStyleMask,
 };
@@ -31,7 +31,10 @@ use crate::config::{
     DisplayUnit, DoubleClickAction, DragAction, HdrMode, ImageBackground, Language, OpenMode,
     Preferences, Theme, WheelBase, WindowGeometry, ZoomQuality,
 };
-use crate::domain::edit::{CropRect, EditState, ExportFormat, ExportOptions};
+use crate::domain::edit::{
+    CropDrag, EditState, ExportFormat, ExportOptions, crop_to_view, grip_at, is_full_crop,
+    move_crop, resize_crop, view_to_image,
+};
 use crate::domain::image_info::ColorTag;
 use crate::domain::shortcuts::{Action, KeyCombo, default_shortcuts};
 use crate::domain::sort::SortKey;
@@ -42,6 +45,7 @@ use crate::platform::menu::{Command, context_menu, setup_main_menu};
 use crate::platform::state::{Runtime, SharedRuntime, ViewportPatch};
 use crate::platform::{clipboard, dialog, fs, imageio, security, vision};
 use crate::ui::about::{build_about_window, build_shortcuts_window};
+use crate::ui::crop::{build_crop_bar, cursor_for_grip, draw_crop_overlay};
 use crate::ui::hints::build_hints;
 use crate::ui::info_panel::{
     INFO_PANEL_WIDTH, TAG_ALL_BUTTON, TAG_BUTTON_BASE, TAG_CUSTOM_BASE, build_info_panel,
@@ -79,6 +83,11 @@ const PIN_CLOSE_SIZE: f64 = 20.0;
 
 /// 「拷贝对象」光影扫描动画总时长（秒）。
 const SUBJECT_SHIMMER_SECS: f64 = 0.85;
+
+/// 裁剪调节柄的可点击半径、边条带宽度（视图点）与选区最小显示边长（视图点）。
+const CROP_GRIP_HIT_RADIUS: f64 = 28.0;
+const CROP_EDGE_HIT_BAND: f64 = 9.0;
+const CROP_MIN_VIEW_SIZE: f64 = 48.0;
 
 /// 细节代理（长边 `max_long` 像素）对应的宽高。
 fn tier_dims(iw: f64, ih: f64, max_long: usize) -> (f64, f64) {
@@ -127,6 +136,9 @@ struct AppDelegateIvars {
     /// 底部缩略图栏与签名。
     bar_view: RefCell<Option<Retained<NSScrollView>>>,
     bar_sig: Cell<u64>,
+    /// 裁剪模式的浮动「取消 / 完成」按钮条与签名。
+    crop_bar_view: RefCell<Option<Retained<NSView>>>,
+    crop_bar_sig: Cell<u64>,
     /// 顶部工具栏与签名。
     toolbar_view: RefCell<Option<Retained<NSView>>>,
     toolbar_sig: Cell<u64>,
@@ -393,6 +405,18 @@ define_class!(
             self.update_title();
         }
 
+
+
+        #[unsafe(method(cropCancel:))]
+        fn crop_cancel_action(&self, _sender: &AnyObject) {
+            self.cancel_crop();
+        }
+
+        #[unsafe(method(cropDone:))]
+        fn crop_done_action(&self, _sender: &AnyObject) {
+            self.finish_crop();
+        }
+
         /// 滚动位置变化：标记脏，由 0.12s 主线程定时器统一补充可见区缩略图。
         #[unsafe(method(mediaBoundsChanged:))]
         fn media_bounds_changed(&self, _notification: &NSNotification) {
@@ -498,6 +522,8 @@ impl PicasaAppDelegate {
             info_sig: Cell::new(0),
             bar_view: RefCell::new(None),
             bar_sig: Cell::new(0),
+            crop_bar_view: RefCell::new(None),
+            crop_bar_sig: Cell::new(0),
             toolbar_view: RefCell::new(None),
             toolbar_sig: Cell::new(0),
             prefetch: RefCell::new(None),
@@ -820,6 +846,60 @@ impl PicasaAppDelegate {
             && let Some(win) = self.ivars().runtime.borrow().window.clone()
         {
             win.makeFirstResponder(Some(&content));
+        }
+    }
+
+    /// 取消裁剪：退出裁剪模式，恢复进入前的缩放视野与面板布局。
+    fn cancel_crop(&self) {
+        if !self.ivars().runtime.borrow().crop_active {
+            return;
+        }
+        let restore_rect = self.ivars().runtime.borrow_mut().cancel_crop();
+        self.reapply_layout();
+        if let Some(rect) = restore_rect {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.layout.image = rect;
+            rt.clamp_pan();
+            rt.needs_redraw = true;
+        }
+        // 退出裁剪后不突然弹出操作提示，等下一次交互再淡入。
+        self.ivars().runtime.borrow_mut().hints_alpha = 0.0;
+        NSCursor::arrowCursor().set();
+        self.redraw();
+        self.refresh_overlays();
+        self.focus_canvas();
+        let msg = self.ui_text("已取消裁剪", "已取消裁剪", "Crop canceled");
+        self.set_status(msg);
+    }
+
+    /// 完成裁剪：应用选区并退出裁剪模式，回到适应窗口显示。
+    fn finish_crop(&self) {
+        if !self.ivars().runtime.borrow().crop_active {
+            return;
+        }
+        let backing = self.current_backing();
+        let result = self.ivars().runtime.borrow_mut().finish_crop(backing);
+        match result {
+            Ok(applied) => {
+                self.reapply_layout();
+                // 退出裁剪后不突然弹出操作提示，等下一次交互再淡入。
+                self.ivars().runtime.borrow_mut().hints_alpha = 0.0;
+                NSCursor::arrowCursor().set();
+                self.redraw();
+                self.refresh_overlays();
+                self.focus_canvas();
+                let msg = if applied {
+                    self.ui_text("已完成裁剪", "已完成裁剪", "Crop applied")
+                } else {
+                    self.ui_text("已退出裁剪", "已退出裁剪", "Crop closed")
+                };
+                self.set_status(msg);
+            }
+            Err(e) => {
+                self.redraw();
+                let prefix = self.ui_text("裁剪失败", "裁剪失敗", "Crop failed");
+                dialog::show_error(&format!("{prefix}：{e}"));
+            }
         }
     }
 
@@ -1740,6 +1820,7 @@ impl PicasaAppDelegate {
             current_path,
             current_color_tag,
             empty,
+            crop_active,
         ) = {
             let rt = self.ivars().runtime.borrow();
             (
@@ -1767,15 +1848,20 @@ impl PicasaAppDelegate {
                     .map(|e| e.color_tag.code())
                     .unwrap_or(0),
                 rt.collection.entries.is_empty(),
+                rt.crop_active,
             )
         };
         let lang = lang_code(prefs.language);
         // 幻灯片播放时进入沉浸演示：隐藏侧栏/信息面板/缩略图/工具栏与提示。
-        let sidebar_visible = sidebar_visible && !slideshow_active;
+        // 裁剪编辑时隐藏侧栏/信息面板/缩略图栏，使图片与四角调节柄占据完整画布。
+        let sidebar_visible = sidebar_visible && !slideshow_active && !crop_active;
         let toolbar_visible = chrome_visible && prefs.show_toolbar && !slideshow_active;
-        let panel_visible =
-            (info_visible || prefs.tags_panel_visible) && info.is_some() && !slideshow_active;
-        let bar_visible = prefs.show_bottom_thumbnails && !empty && !slideshow_active;
+        let panel_visible = (info_visible || prefs.tags_panel_visible)
+            && info.is_some()
+            && !slideshow_active
+            && !crop_active;
+        let bar_visible =
+            prefs.show_bottom_thumbnails && !empty && !slideshow_active && !crop_active;
         let left = if sidebar_visible { SIDEBAR_WIDTH } else { 0.0 };
         let right = if panel_visible { INFO_PANEL_WIDTH } else { 0.0 };
         let bar_h = if bar_visible {
@@ -1925,6 +2011,7 @@ impl PicasaAppDelegate {
                 tags: prefs.tags_panel_visible,
                 thumbnails: prefs.show_bottom_thumbnails,
                 playing: slideshow_active,
+                cropping: crop_active,
             };
             let mut hasher = DefaultHasher::new();
             toolbar_visible.hash(&mut hasher);
@@ -1935,6 +2022,7 @@ impl PicasaAppDelegate {
             state.tags.hash(&mut hasher);
             state.thumbnails.hash(&mut hasher);
             state.playing.hash(&mut hasher);
+            state.cropping.hash(&mut hasher);
             let sig = hasher.finish();
             if toolbar_visible {
                 let frame = NSRect::new(
@@ -1961,9 +2049,41 @@ impl PicasaAppDelegate {
             }
         }
 
+        // ---- 裁剪浮动按钮（取消 / 完成）----
+        if crop_active {
+            let mut hasher = DefaultHasher::new();
+            lang.hash(&mut hasher);
+            crop_active.hash(&mut hasher);
+            let sig = hasher.finish();
+            let bottom_margin = 26.0;
+            if sig != self.ivars().crop_bar_sig.get()
+                || self.ivars().crop_bar_view.borrow().is_none()
+            {
+                let (bar, bw, _bh) = build_crop_bar(prefs.language, self);
+                let x = ((w - bw) / 2.0).max(12.0);
+                bar.setFrameOrigin(NSPoint::new(x, bottom_margin));
+                if let Some(old) = self.ivars().crop_bar_view.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&bar);
+                *self.ivars().crop_bar_view.borrow_mut() = Some(bar);
+                self.ivars().crop_bar_sig.set(sig);
+            } else if let Some(bar) = self.ivars().crop_bar_view.borrow().as_ref() {
+                let bw = bar.frame().size.width;
+                bar.setFrameOrigin(NSPoint::new(((w - bw) / 2.0).max(12.0), bottom_margin));
+            }
+        } else if let Some(old) = self.ivars().crop_bar_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().crop_bar_sig.set(0);
+        }
+
         // ---- 操作提示 ----
-        let hints_enabled =
-            hints_visible && prefs.show_hints && chrome_visible && !empty && !slideshow_active;
+        let hints_enabled = hints_visible
+            && prefs.show_hints
+            && chrome_visible
+            && !empty
+            && !slideshow_active
+            && !crop_active;
         let mut hasher = DefaultHasher::new();
         hints_enabled.hash(&mut hasher);
         lang.hash(&mut hasher);
@@ -2091,6 +2211,9 @@ impl PicasaAppDelegate {
         }
         if let Some(hud) = self.ivars().slideshow_hud.borrow().as_ref() {
             content.addSubview_positioned_relativeTo(hud, NSWindowOrderingMode::Above, None);
+        }
+        if let Some(bar) = self.ivars().crop_bar_view.borrow().as_ref() {
+            content.addSubview_positioned_relativeTo(bar, NSWindowOrderingMode::Above, None);
         }
 
         self.update_selection();
@@ -2279,9 +2402,7 @@ impl PicasaAppDelegate {
             rt.slideshow_saved_chrome = rt.chrome_visible;
             rt.slideshow_saved_zoom = Some((rt.zoom_override, rt.free_zoom));
             rt.chrome_visible = false;
-            rt.crop_active = false;
-            rt.crop_start = None;
-            rt.crop_preview = None;
+            rt.clear_crop_state();
             rt.set_zoom_override(ZoomMode::FitWindow, backing);
             // 进入系统全屏演示（若已在全屏则保持现状，退出时不重复切换）。
             // 注意：`toggleFullScreen` 会同步回调 `windowDidResize:`，
@@ -2446,9 +2567,7 @@ impl PicasaAppDelegate {
             };
             rt.collection.index = target;
             rt.edit = Default::default();
-            rt.crop_active = false;
-            rt.crop_start = None;
-            rt.crop_preview = None;
+            rt.clear_crop_state();
             let pf = self.ivars().prefetch.borrow_mut().take();
             if let Some((ppath, decoded)) = pf
                 && ppath == path
@@ -2702,6 +2821,32 @@ impl PicasaAppDelegate {
 
     fn handle_command(&self, cmd: Command) {
         let mtm = self.mtm();
+        // 裁剪编辑为模态过程：仅允许缩放/视野相关与窗口级命令，其余提示先完成或取消。
+        if self.ivars().runtime.borrow().crop_active {
+            let allowed = matches!(
+                cmd,
+                Command::Crop
+                    | Command::ZoomIn
+                    | Command::ZoomOut
+                    | Command::ActualSize
+                    | Command::FitWindow
+                    | Command::Fullscreen
+                    | Command::CloseWindow
+                    | Command::CloseAllWindows
+                    | Command::Quit
+                    | Command::About
+                    | Command::Settings
+            );
+            if !allowed {
+                let msg = self.ui_text(
+                    "请先完成或取消裁剪",
+                    "請先完成或取消裁剪",
+                    "Finish or cancel the crop first",
+                );
+                self.set_status(msg);
+                return;
+            }
+        }
         match cmd {
             Command::About => {
                 let prefs = self.ivars().runtime.borrow().prefs.clone();
@@ -3047,14 +3192,40 @@ impl PicasaAppDelegate {
                 self.refresh_overlays();
             }
             Command::Crop => {
-                let mut rt = self.ivars().runtime.borrow_mut();
-                rt.crop_active = true;
-                rt.crop_start = None;
-                rt.crop_preview = None;
-                rt.chrome_visible = false;
-                drop(rt);
+                let (has_image, already) = {
+                    let rt = self.ivars().runtime.borrow();
+                    (rt.decoded.is_some(), rt.crop_active)
+                };
+                if !has_image {
+                    let msg = self.ui_text("当前没有图片", "目前沒有圖片", "No image to crop");
+                    self.set_status(msg);
+                    return;
+                }
+                if already {
+                    let msg = self.ui_text(
+                        "拖动四角或四边调节裁剪范围",
+                        "拖曳四角或四邊調整裁剪範圍",
+                        "Drag the corner or edge handles to adjust the crop",
+                    );
+                    self.set_status(msg);
+                    return;
+                }
+                if !self.ivars().runtime.borrow_mut().begin_crop() {
+                    return;
+                }
+                if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
+                    win.setAcceptsMouseMovedEvents(true);
+                }
+                self.reapply_layout();
                 self.refresh_overlays();
-                self.set_status("在图片上拖拽选择裁剪区域，松手完成裁剪");
+                self.redraw();
+                self.focus_canvas();
+                let msg = self.ui_text(
+                    "拖动四角或四边调整裁剪范围；滚轮或捏合缩放，拖动图片平移；点击「完成」或按 Return 应用，点击「取消」或按 Esc 放弃",
+                    "拖曳四角或四邊調整裁剪範圍；滾輪或捏合縮放，拖曳圖片平移；點擊「完成」或按 Return 套用，點擊「取消」或按 Esc 放棄",
+                    "Drag the corners or edges to crop. Scroll or pinch to zoom, drag to pan. Done / Return applies, Cancel / Esc discards.",
+                );
+                self.set_status(msg);
             }
             Command::CropOverwrite => {
                 let current = self
@@ -3589,7 +3760,23 @@ impl PicasaContentView {
         runtime: SharedRuntime,
     ) -> Retained<Self> {
         let this = this.set_ivars(ContentViewIvars { runtime });
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // 裁剪模式需要跟踪鼠标移动以切换光标（四角/四边缩放、选区移动、平移）。
+        let options = NSTrackingAreaOptions::MouseMoved
+            | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::ActiveInKeyWindow
+            | NSTrackingAreaOptions::InVisibleRect;
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                this.bounds(),
+                options,
+                Some(&*this),
+                None,
+            )
+        };
+        this.addTrackingArea(&area);
+        this
     }
 
     /// 画布交互后触发操作提示短暂显示并自动淡出。
@@ -3625,6 +3812,63 @@ impl PicasaContentView {
             delegate.maybe_request_detail();
             delegate.maybe_request_hd();
         }
+    }
+
+    /// 指针是否落在画布本身（而不是工具栏、裁剪浮动按钮等子视图）上。
+    fn pointer_on_canvas(&self, window_loc: NSPoint) -> bool {
+        let local = self.convertPoint_fromView(window_loc, None);
+        let Some(hit) = self.hitTest(local) else {
+            return false;
+        };
+        std::ptr::eq(Retained::as_ptr(&hit) as *const Self, self as *const Self)
+    }
+
+    /// 根据指针位置更新裁剪光标：四角为对角缩放、上下边为上下缩放、左右边为左右缩放，
+    /// 选区内（可移动）或图片超出窗口（可平移）时为张手，按住拖拽时为抓拳。
+    /// 非裁剪模式或指针位于浮层控件上时恢复默认箭头。
+    fn update_crop_cursor(&self, window_loc: NSPoint) {
+        if !self.pointer_on_canvas(window_loc) {
+            NSCursor::arrowCursor().set();
+            return;
+        }
+        let cursor = {
+            let rt = self.ivars().runtime.borrow();
+            if !rt.crop_active {
+                NSCursor::arrowCursor()
+            } else if let (Some(crop), Some(decoded)) = (rt.crop_rect, rt.decoded.as_ref()) {
+                let h = self.bounds().size.height;
+                let p = (window_loc.x, h - window_loc.y);
+                let image_px = (
+                    decoded.info.pixel_width as f64,
+                    decoded.info.pixel_height as f64,
+                );
+                let img = rt.layout.image;
+                let left = rt.canvas_left;
+                let view_rect =
+                    crop_to_view(crop, left + img.x, img.y, img.width, img.height, image_px);
+                let grip = grip_at(view_rect, p, CROP_GRIP_HIT_RADIUS, CROP_EDGE_HIT_BAND);
+                let inside = p.0 >= view_rect.x
+                    && p.0 <= view_rect.x + view_rect.width
+                    && p.1 >= view_rect.y
+                    && p.1 <= view_rect.y + view_rect.height;
+                let can_move = inside && !is_full_crop(crop, image_px);
+                let avail_h =
+                    (rt.layout.window.height - rt.layout_top_inset - rt.layout_bottom_inset)
+                        .max(1.0);
+                let pannable =
+                    img.width > rt.layout.window.width + 0.5 || img.height > avail_h + 0.5;
+                if let Some(grip) = grip {
+                    cursor_for_grip(grip)
+                } else if can_move || pannable {
+                    NSCursor::openHandCursor()
+                } else {
+                    NSCursor::arrowCursor()
+                }
+            } else {
+                NSCursor::arrowCursor()
+            }
+        };
+        cursor.set();
     }
 }
 
@@ -3765,17 +4009,30 @@ define_class!(
                     }
                 }
             }
-            if let Some(crop) = rt.crop_preview {
+            if rt.crop_active
+                && let Some(crop) = rt.crop_rect
+                && let Some(decoded) = rt.decoded.as_ref()
+            {
                 let img = rt.layout.image;
-                let rect = CGRect::new(
-                    CGPoint::new(left + img.x + crop.x, h - (img.y + crop.y + crop.height)),
-                    CGSize::new(crop.width, crop.height),
+                let image_px = (
+                    decoded.info.pixel_width as f64,
+                    decoded.info.pixel_height as f64,
                 );
-                unsafe {
-                    CGContext::set_stroke_color(Some(&cg), [1.0, 0.85, 0.2, 1.0].as_ptr());
-                    CGContext::set_line_width(Some(&cg), 2.0);
-                    CGContext::stroke_rect(Some(&cg), rect);
-                }
+                let selection = crop_to_view(
+                    crop,
+                    left + img.x,
+                    img.y,
+                    img.width,
+                    img.height,
+                    image_px,
+                );
+                draw_crop_overlay(
+                    &cg,
+                    bounds.size.width,
+                    h,
+                    selection,
+                    rt.crop_drag.is_some(),
+                );
             }
             unsafe { CGContext::restore_g_state(Some(&cg)) };
         }
@@ -3798,6 +4055,17 @@ define_class!(
                         "Space" => delegate.toggle_slideshow_pause(),
                         "Left" | "Up" => delegate.slideshow_step(false),
                         "Right" | "Down" => delegate.slideshow_step(true),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            // 裁剪编辑中：Esc 取消、Return 完成，其余快捷键暂不响应，避免误切图或触发其他编辑。
+            if self.ivars().runtime.borrow().crop_active {
+                if let Some(delegate) = delegate.as_ref() {
+                    match key.as_str() {
+                        "Esc" => delegate.cancel_crop(),
+                        "Return" => delegate.finish_crop(),
                         _ => {}
                     }
                 }
@@ -3845,7 +4113,21 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
-            if self.ivars().runtime.borrow().slideshow_active
+            let (slideshow_active, crop_active) = {
+                let rt = self.ivars().runtime.borrow();
+                (rt.slideshow_active, rt.crop_active)
+            };
+            if crop_active {
+                if let Some(delegate) = self
+                    .window()
+                    .and_then(|w| w.delegate())
+                    .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+                {
+                    delegate.cancel_crop();
+                }
+                return;
+            }
+            if slideshow_active
                 && let Some(delegate) = self
                     .window()
                     .and_then(|w| w.delegate())
@@ -3874,7 +4156,12 @@ define_class!(
                 return;
             }
             let anchor = (lx, ly);
-            let action = if cmd {
+            // 裁剪编辑中：滚轮/捏合缩放图片，⌥ + 滚轮平移，让四角调节柄可以进入视野；
+            // 不响应翻页，避免裁剪过程被切图打断。
+            let cropping = rt.crop_active;
+            let action = if rt.crop_active {
+                if alt { WheelBase::Pan } else { WheelBase::Zoom }
+            } else if cmd {
                 WheelBase::Page
             } else if alt {
                 WheelBase::Pan
@@ -3891,6 +4178,9 @@ define_class!(
                 let (px, py) = (dx * scale, dy * scale);
                 drop(rt);
                 self.pan_viewport(px, py);
+                if cropping {
+                    self.update_crop_cursor(event.locationInWindow());
+                }
                 return;
             }
             match action {
@@ -3910,12 +4200,18 @@ define_class!(
             self.setNeedsDisplay(true);
             self.notify_viewport_changed();
             self.notify_hints();
+            if cropping {
+                self.update_crop_cursor(event.locationInWindow());
+            }
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            if self.ivars().runtime.borrow().slideshow_active {
-                return;
+            {
+                let rt = self.ivars().runtime.borrow();
+                if rt.slideshow_active || rt.crop_active {
+                    return;
+                }
             }
             // 菜单项 action 是 `menuAction:`，挂在 AppDelegate 上，而不是本视图。
             let Some(delegate) = self
@@ -3942,9 +4238,74 @@ define_class!(
             let mut rt = self.ivars().runtime.borrow_mut();
             let lx = loc.x - rt.canvas_left;
             if rt.crop_active {
-                rt.crop_start = Some((lx, h - loc.y));
-                rt.drag_pan_image = false;
                 rt.drag_start = None;
+                rt.drag_pan_image = false;
+                rt.drag_moved = false;
+                rt.drag_distance = 0.0;
+                let Some(crop) = rt.crop_rect else {
+                    return;
+                };
+                let image_px = match rt.decoded.as_ref() {
+                    Some(d) => (
+                        d.info.pixel_width as f64,
+                        d.info.pixel_height as f64,
+                    ),
+                    None => return,
+                };
+                let img = rt.layout.image;
+                let left = rt.canvas_left;
+                let p = (loc.x, h - loc.y);
+                let view_rect = crop_to_view(
+                    crop,
+                    left + img.x,
+                    img.y,
+                    img.width,
+                    img.height,
+                    image_px,
+                );
+                let pointer_img = view_to_image(
+                    p.0,
+                    p.1,
+                    left + img.x,
+                    img.y,
+                    img.width,
+                    img.height,
+                    image_px,
+                );
+                let alt = event
+                    .modifierFlags()
+                    .contains(NSEventModifierFlags::Option);
+                let inside = p.0 >= view_rect.x
+                    && p.0 <= view_rect.x + view_rect.width
+                    && p.1 >= view_rect.y
+                    && p.1 <= view_rect.y + view_rect.height;
+                rt.crop_drag = if !alt
+                    && let Some(grip) =
+                        grip_at(view_rect, p, CROP_GRIP_HIT_RADIUS, CROP_EDGE_HIT_BAND)
+                {
+                    let corner = grip.corner(crop);
+                    Some(CropDrag::Resize {
+                        grip,
+                        start: crop,
+                        grab_offset: (pointer_img.0 - corner.0, pointer_img.1 - corner.1),
+                    })
+                } else if !alt && inside && !is_full_crop(crop, image_px) {
+                    // 选区未占满整图时：在选区内拖拽移动裁剪框。
+                    Some(CropDrag::Move {
+                        start: crop,
+                        start_pointer: pointer_img,
+                    })
+                } else {
+                    // 其余情况（选区为整图、点选区外或按住 ⌥）：拖拽平移图片。
+                    Some(CropDrag::Pan { last_view: p })
+                };
+                let cursor = match rt.crop_drag {
+                    Some(CropDrag::Resize { grip, .. }) => cursor_for_grip(grip),
+                    _ => NSCursor::closedHandCursor(),
+                };
+                cursor.set();
+                drop(rt);
+                self.setNeedsDisplay(true);
                 return;
             }
             let img = rt.layout.image;
@@ -3998,16 +4359,80 @@ define_class!(
             let h = self.bounds().size.height;
             let lx = loc.x - rt.canvas_left;
             if rt.crop_active {
-                if let Some(start) = rt.crop_start {
-                    let cur = (lx, h - loc.y);
-                    let img = rt.layout.image;
-                    let x = start.0.min(cur.0).max(img.x) - img.x;
-                    let y = start.1.min(cur.1).max(img.y) - img.y;
-                    let w = (start.0 - cur.0).abs().min(img.x + img.width - (x + img.x));
-                    let ht = (start.1 - cur.1).abs().min(img.y + img.height - (y + img.y));
-                    rt.crop_preview = Some(CropRect { x, y, width: w.max(1.0), height: ht.max(1.0) });
-                    self.setNeedsDisplay(true);
+                let Some(drag) = rt.crop_drag else {
+                    return;
+                };
+                let p = (loc.x, h - loc.y);
+                match drag {
+                    CropDrag::Pan { last_view } => {
+                        let dx = p.0 - last_view.0;
+                        let dy = p.1 - last_view.1;
+                        rt.crop_drag = Some(CropDrag::Pan { last_view: p });
+                        rt.pan(dx, dy);
+                        drop(rt);
+                        self.setNeedsDisplay(true);
+                        self.notify_viewport_changed();
+                        return;
+                    }
+                    CropDrag::Move {
+                        start,
+                        start_pointer,
+                    } => {
+                        let Some(decoded) = rt.decoded.as_ref() else {
+                            return;
+                        };
+                        let image_px = (
+                            decoded.info.pixel_width as f64,
+                            decoded.info.pixel_height as f64,
+                        );
+                        let img = rt.layout.image;
+                        let left = rt.canvas_left;
+                        let cur_img = view_to_image(
+                            p.0,
+                            p.1,
+                            left + img.x,
+                            img.y,
+                            img.width,
+                            img.height,
+                            image_px,
+                        );
+                        let delta = (cur_img.0 - start_pointer.0, cur_img.1 - start_pointer.1);
+                        rt.crop_rect = Some(move_crop(start, delta, image_px));
+                    }
+                    CropDrag::Resize {
+                        grip,
+                        start,
+                        grab_offset,
+                    } => {
+                        let Some(decoded) = rt.decoded.as_ref() else {
+                            return;
+                        };
+                        let image_px = (
+                            decoded.info.pixel_width as f64,
+                            decoded.info.pixel_height as f64,
+                        );
+                        let img = rt.layout.image;
+                        let left = rt.canvas_left;
+                        let cur_img = view_to_image(
+                            p.0,
+                            p.1,
+                            left + img.x,
+                            img.y,
+                            img.width,
+                            img.height,
+                            image_px,
+                        );
+                        let target = (cur_img.0 - grab_offset.0, cur_img.1 - grab_offset.1);
+                        let sx = img.width / image_px.0.max(1.0);
+                        let sy = img.height / image_px.1.max(1.0);
+                        let min_px = (
+                            (CROP_MIN_VIEW_SIZE / sx.max(1e-6)).clamp(1.0, image_px.0),
+                            (CROP_MIN_VIEW_SIZE / sy.max(1e-6)).clamp(1.0, image_px.1),
+                        );
+                        rt.crop_rect = Some(resize_crop(start, grip, target, image_px, min_px));
+                    }
                 }
+                self.setNeedsDisplay(true);
                 return;
             }
             let Some(start) = rt.drag_start else {
@@ -4037,8 +4462,7 @@ define_class!(
         }
 
         #[unsafe(method(mouseUp:))]
-        fn mouse_up(&self, _event: &NSEvent) {
-            let backing = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+        fn mouse_up(&self, event: &NSEvent) {
             let mut rt = self.ivars().runtime.borrow_mut();
             // 只有“按下后未发生拖动”的单击才切换界面，拖拽平移不再误触工具栏显隐。
             let was_click = rt.drag_start.is_some() && !rt.drag_moved && !rt.crop_active;
@@ -4047,16 +4471,15 @@ define_class!(
             rt.drag_moved = false;
             rt.drag_distance = 0.0;
             if rt.crop_active {
-                if let Some(crop) = rt.crop_preview.take() {
-                    rt.edit.crop = Some(crop);
-                    rt.crop_active = false;
-                    rt.crop_start = None;
-                    if let Err(e) = rt.apply_edit_to_decoded() {
-                        eprintln!("裁剪失败：{e}");
-                    }
-                    rt.set_zoom_override(ZoomMode::FitWindow, backing);
-                }
+                // 松手只结束拖拽，裁剪选区保持显示，等待浮动按钮「完成」或「取消」。
+                rt.crop_drag = None;
+                drop(rt);
                 self.setNeedsDisplay(true);
+                self.notify_viewport_changed();
+                self.notify_hints();
+                // 回到悬停状态：若指针仍停在角/边上恢复对应缩放光标，否则按可移动/可平移情况显示张手。
+                self.update_crop_cursor(event.locationInWindow());
+                return;
             }
             drop(rt);
             if was_click {
@@ -4076,10 +4499,32 @@ define_class!(
             self.notify_hints();
         }
 
+        /// 鼠标移动时按所在位置（四角/四边调节柄、选区内、可平移区域）切换裁剪光标。
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.update_crop_cursor(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.update_crop_cursor(event.locationInWindow());
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            NSCursor::arrowCursor().set();
+        }
+
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            if !self.ivars().runtime.borrow().prefs.logitech_side_nav {
-                return;
+            {
+                let rt = self.ivars().runtime.borrow();
+                if rt.crop_active || rt.slideshow_active {
+                    return;
+                }
+                if !rt.prefs.logitech_side_nav {
+                    return;
+                }
             }
             {
                 let mut rt = self.ivars().runtime.borrow_mut();
@@ -4101,7 +4546,10 @@ define_class!(
             let factor = 1.0 + event.magnification() * 0.5;
             let loc = event.locationInWindow();
             let h = self.bounds().size.height;
-            let left = self.ivars().runtime.borrow().canvas_left;
+            let (left, cropping) = {
+                let rt = self.ivars().runtime.borrow();
+                (rt.canvas_left, rt.crop_active)
+            };
             self.ivars()
                 .runtime
                 .borrow_mut()
@@ -4109,10 +4557,16 @@ define_class!(
             self.setNeedsDisplay(true);
             self.notify_viewport_changed();
             self.notify_hints();
+            if cropping {
+                self.update_crop_cursor(loc);
+            }
         }
 
         #[unsafe(method(swipeWithEvent:))]
         fn swipe(&self, event: &NSEvent) {
+            if self.ivars().runtime.borrow().crop_active {
+                return;
+            }
             let dx = event.deltaX();
             // 幻灯片播放中：双指左右滑动按沉浸模式翻页（与方向键一致），不打断预解码流程。
             if self.ivars().runtime.borrow().slideshow_active {

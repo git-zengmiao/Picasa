@@ -36,6 +36,7 @@ pub struct ToolbarState {
     pub tags: bool,
     pub thumbnails: bool,
     pub playing: bool,
+    pub cropping: bool,
 }
 
 fn rgba(r: f64, g: f64, b: f64, a: f64) -> Retained<NSColor> {
@@ -208,7 +209,7 @@ pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Ret
         ),
     ];
     let edit = [
-        icon("裁剪", "crop", Command::Crop),
+        icon_toggle("裁剪", "crop", Command::Crop, state.cropping),
         icon("导出", "square.and.arrow.up", Command::Export),
     ];
     let tools = [

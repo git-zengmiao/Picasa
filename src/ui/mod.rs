@@ -1,6 +1,7 @@
 //! 视图层。
 
 pub mod about;
+pub mod crop;
 pub mod glass;
 pub mod hints;
 pub mod info_panel;
