@@ -1,0 +1,4626 @@
+//! AppKit 应用生命周期、原生窗口、视图事件与命令分发。
+
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlStateValueOn,
+    NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFontWeightSemibold, NSGraphicsContext,
+    NSImage, NSImageSymbolConfiguration, NSMenuItem, NSPanel, NSPopUpButton, NSScreen,
+    NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSViewBoundsDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
+    NSWindowStyleMask,
+};
+use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
+use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
+use objc2_foundation::{
+    MainThreadMarker, NSData, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
+    NSPoint, NSRect, NSSize, NSString, NSTimer,
+};
+
+use crate::config::{
+    DisplayUnit, DoubleClickAction, DragAction, HdrMode, ImageBackground, Language, OpenMode,
+    Preferences, Theme, WheelBase, WindowGeometry, ZoomQuality,
+};
+use crate::domain::edit::{CropRect, EditState, ExportFormat, ExportOptions};
+use crate::domain::image_info::ColorTag;
+use crate::domain::shortcuts::{Action, KeyCombo, default_shortcuts};
+use crate::domain::sort::SortKey;
+use crate::domain::zoom::{Rect, ZoomMode};
+use crate::error::PicasaError;
+use crate::platform::async_tasks::{self, Payload, TaskQueue};
+use crate::platform::menu::{Command, context_menu, setup_main_menu};
+use crate::platform::state::{Runtime, SharedRuntime, ViewportPatch};
+use crate::platform::{clipboard, dialog, fs, imageio, security, vision};
+use crate::ui::about::{build_about_window, build_shortcuts_window};
+use crate::ui::hints::build_hints;
+use crate::ui::info_panel::{
+    INFO_PANEL_WIDTH, TAG_ALL_BUTTON, TAG_BUTTON_BASE, TAG_CUSTOM_BASE, build_info_panel,
+};
+use crate::ui::ocr::{build_ocr_toast, build_ocr_window};
+use crate::ui::scroll::scroll_to;
+use crate::ui::settings::{SETTING_TAG_BASE, SettingControl, build_settings_window};
+use crate::ui::shimmer::{ShimmerView, build_shimmer};
+use crate::ui::sidebar::{
+    SIDEBAR_TAG_BASE, SIDEBAR_WIDTH, SidebarAction, build_sidebar, default_tree_root,
+    style_sidebar_item,
+};
+use crate::ui::slideshow::{SlideshowTimer, build_slideshow_hud};
+use crate::ui::thumbnail_bar::{
+    THUMB_TAG_BASE, ThumbCache, ThumbKey, apply_thumbnail, bar_height, bar_step, build_bar,
+    thumbnail_size_px,
+};
+use crate::ui::toolbar::{TOOLBAR_HEIGHT, TOOLBAR_MARGIN, ToolbarState, build_toolbar};
+
+static LAUNCH_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+static LAUNCH_PIN: OnceLock<bool> = OnceLock::new();
+
+/// 应用图标（256px PNG），用于直接运行二进制（非 .app 包）时 Dock 也有正确图标；
+/// 打包为 .app 时由 Info.plist + AppIcon.icns 提供全尺寸图标。
+static APP_ICON_PNG: &[u8] = include_bytes!("../../assets/AppIcon_256.png");
+
+/// 视口高清补丁允许的最大像素数（约 112MB）；超过时缩小缓冲 padding。
+const PATCH_MAX_PIXELS: u64 = 28_000_000;
+
+/// 置顶贴图窗口的最大预览尺寸、最小边长与关闭按钮直径。
+const PIN_MAX_WIDTH: f64 = 420.0;
+const PIN_MAX_HEIGHT: f64 = 340.0;
+const PIN_MIN_SIDE: f64 = 64.0;
+const PIN_CLOSE_SIZE: f64 = 20.0;
+
+/// 「拷贝对象」光影扫描动画总时长（秒）。
+const SUBJECT_SHIMMER_SECS: f64 = 0.85;
+
+/// 细节代理（长边 `max_long` 像素）对应的宽高。
+fn tier_dims(iw: f64, ih: f64, max_long: usize) -> (f64, f64) {
+    let l = max_long.max(1) as f64;
+    if iw >= ih {
+        (l, (ih * l / iw.max(1.0)).max(1.0).round())
+    } else {
+        ((iw * l / ih.max(1.0)).max(1.0).round(), l)
+    }
+}
+
+struct AppDelegateIvars {
+    runtime: SharedRuntime,
+    slideshow: RefCell<SlideshowTimer>,
+    fs_timer: RefCell<Option<Retained<NSTimer>>>,
+    auxiliary_windows: RefCell<Vec<Retained<NSWindow>>>,
+    /// 后台任务结果队列（解码 / 缩略图 / Vision）。
+    tasks: TaskQueue,
+    /// 主线程缩略图缓存，键为 (路径, 像素边长)。
+    thumb_cache: RefCell<ThumbCache>,
+    /// 已提交但尚未返回的任务，避免重复派发。
+    pending_thumbs: RefCell<Vec<ThumbKey>>,
+    /// 最近一次状态提示（OCR 等异步操作的即时反馈）。
+    status: RefCell<Option<String>>,
+    /// 当前操作提示视图（用于交互时淡入与静止后淡出）。
+    hints_view: RefCell<Option<Retained<NSView>>>,
+    hints_sig: Cell<u64>,
+    /// 操作提示淡出计时器（停留计时或逐帧淡出）。
+    hints_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// 最近一次画布交互时间，用于连续拖动/捏合时节流重置提示计时器。
+    hints_last_activity: Cell<Option<Instant>>,
+    /// 底部缩略图栏滚动视图，用于键盘选中项滚动入视口。
+    media_scroll: RefCell<Option<Retained<NSScrollView>>>,
+    /// 滚动监听对象（clip view），重建浮层时移除通知。
+    media_clip: RefCell<Option<Retained<NSView>>>,
+    /// 滚动位置变化后延后到主线程定时器统一按可见区补缩略图。
+    media_dirty: Cell<bool>,
+    /// 左侧边栏：根视图、动作表、结构签名、展开的文件夹集合。
+    sidebar_view: RefCell<Option<Retained<NSView>>>,
+    sidebar_rows: RefCell<Vec<SidebarAction>>,
+    sidebar_sig: Cell<u64>,
+    expanded_folders: RefCell<BTreeSet<PathBuf>>,
+    /// 右侧 EXIF 信息面板与签名。
+    info_view: RefCell<Option<Retained<NSView>>>,
+    info_sig: Cell<u64>,
+    /// 底部缩略图栏与签名。
+    bar_view: RefCell<Option<Retained<NSScrollView>>>,
+    bar_sig: Cell<u64>,
+    /// 顶部工具栏与签名。
+    toolbar_view: RefCell<Option<Retained<NSView>>>,
+    toolbar_sig: Cell<u64>,
+    /// 幻灯片下一张的预解码结果与在途请求。
+    prefetch: RefCell<Option<(PathBuf, imageio::DecodedImage)>>,
+    prefetch_pending: RefCell<Option<PathBuf>>,
+    /// OCR 临时提示气泡及其自动关闭计时器。
+    ocr_toast: RefCell<Option<Retained<NSWindow>>>,
+    ocr_toast_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// 幻灯片底部控制条与签名。
+    slideshow_hud: RefCell<Option<Retained<NSView>>>,
+    slideshow_hud_sig: Cell<u64>,
+    /// 空状态提示标签。
+    empty_view: RefCell<Option<Retained<NSView>>>,
+    /// 「拷贝对象」光影扫描动画视图、驱动计时器与起始时间。
+    shimmer_view: RefCell<Option<Retained<ShimmerView>>>,
+    shimmer_timer: RefCell<Option<Retained<NSTimer>>>,
+    shimmer_started: Cell<Option<Instant>>,
+}
+
+struct ContentViewIvars {
+    runtime: SharedRuntime,
+}
+
+struct PinViewIvars {
+    image: RefCell<Option<CFRetained<CGImage>>>,
+    /// 窗口基准显示尺寸（适配后的图像尺寸）；滚轮缩放按该尺寸等比调整窗口。
+    base_size: Cell<(f64, f64)>,
+    /// 相对基准尺寸的缩放倍数。
+    zoom: Cell<f64>,
+    /// 左上角关闭按钮：仅鼠标位于图片区域内时显示。
+    close_button: RefCell<Option<Retained<NSButton>>>,
+    /// 鼠标进入/移出跟踪区域，用于控制关闭按钮显隐。
+    tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
+    runtime: SharedRuntime,
+}
+
+define_class!(
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = AppDelegateIvars]
+    struct PicasaAppDelegate;
+
+    unsafe impl NSObjectProtocol for PicasaAppDelegate {}
+
+    unsafe impl NSApplicationDelegate for PicasaAppDelegate {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, notification: &NSNotification) {
+            let mtm = self.mtm();
+            let app = unsafe { notification.object() }
+                .unwrap()
+                .downcast::<NSApplication>()
+                .unwrap();
+            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            let icon_data = unsafe {
+                NSData::initWithBytes_length(
+                    NSData::alloc(),
+                    APP_ICON_PNG.as_ptr().cast(),
+                    APP_ICON_PNG.len(),
+                )
+            };
+            if let Some(icon) = NSImage::initWithData(NSImage::alloc(), &icon_data) {
+                unsafe { app.setApplicationIconImage(Some(&icon)) };
+            }
+            #[allow(deprecated)]
+            app.activateIgnoringOtherApps(true);
+
+            setup_main_menu(self);
+            self.start_fs_timer();
+
+            let args = LAUNCH_ARGS.get().cloned().unwrap_or_default();
+            let pin = LAUNCH_PIN.get().copied().unwrap_or(false);
+            if args.is_empty() {
+                // 直接启动：侧栏与信息面板沿用上次保存的开关状态（首次默认开启），
+                // 窗口恢复上次位置与大小。
+                if let Some(root) = default_tree_root() {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.workspace_root.is_none() {
+                        rt.workspace_root = Some(root.clone());
+                    }
+                    drop(rt);
+                    self.ivars().expanded_folders.borrow_mut().insert(root);
+                }
+                // 通过 Finder 双击图片（默认图片浏览器）启动时，命令行参数为空，
+                // 文件由 `application:openFiles:` 在 `applicationDidFinishLaunching:` 之前送达，
+                // 此时预览窗口已经创建。这里不能再创建第二个窗口，否则会出现一实一空两个重叠窗口，
+                // 空窗口的缩略图栏位置留白，且需要点两次关闭按钮才能退出。
+                if self.ivars().runtime.borrow().window.is_none() {
+                    let rect = self.initial_window_rect();
+                    self.create_viewer_window(mtm, rect);
+                } else {
+                    self.reapply_layout();
+                    self.redraw();
+                    self.refresh_overlays();
+                }
+            } else {
+                for (i, arg) in args.iter().enumerate() {
+                    let path = PathBuf::from(arg);
+                    let first = i == 0;
+                    self.open_path(&path, pin && first, mtm);
+                }
+            }
+        }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().runtime.borrow().force_save_prefs();
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _sender: &NSApplication) -> bool {
+            self.ivars().runtime.borrow().prefs.quit_on_last_window_close
+        }
+
+        #[unsafe(method(application:openFile:))]
+        fn open_file(&self, _sender: &NSApplication, filename: &NSString) -> bool {
+            let mtm = self.mtm();
+            self.open_path(&PathBuf::from(filename.to_string()), false, mtm);
+            true
+        }
+
+        #[unsafe(method(application:openFiles:))]
+        fn open_files(&self, _sender: &NSApplication, filenames: &objc2_foundation::NSArray<NSString>) {
+            let mtm = self.mtm();
+            for s in filenames.iter() {
+                self.open_path(&PathBuf::from(s.to_string()), false, mtm);
+            }
+        }
+    }
+
+    unsafe impl NSWindowDelegate for PicasaAppDelegate {
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, notification: &NSNotification) {
+            let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            let frame = win.frame();
+            let screen = win
+                .screen()
+                .map(|s| s.visibleFrame())
+                .unwrap_or(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1440.0, 900.0)));
+            let size = win
+                .contentView()
+                .map(|v| v.bounds().size)
+                .unwrap_or(frame.size);
+            let backing = win.backingScaleFactor();
+            {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.apply_layout(
+                    Rect::new(0.0, 0.0, size.width, size.height),
+                    Rect::new(
+                        screen.origin.x,
+                        screen.origin.y,
+                        screen.size.width,
+                        screen.size.height,
+                    ),
+                    backing,
+                );
+            }
+            self.save_window_geometry(&win);
+            self.redraw();
+            self.refresh_overlays();
+        }
+
+        #[unsafe(method(windowDidMove:))]
+        fn window_did_move(&self, notification: &NSNotification) {
+            let Some(win) = notification
+                .object()
+                .and_then(|o| o.downcast::<NSWindow>().ok())
+            else {
+                return;
+            };
+            self.save_window_geometry(&win);
+        }
+    }
+
+    impl PicasaAppDelegate {
+        #[unsafe(method(menuAction:))]
+        fn menu_action(&self, sender: &AnyObject) {
+            let tag: isize = if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
+                item.tag()
+            } else if let Some(control) = sender.downcast_ref::<NSControl>() {
+                control.tag()
+            } else {
+                return;
+            };
+            if (THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+                self.jump_to_index((tag - THUMB_TAG_BASE) as usize);
+                self.focus_canvas();
+            } else if (TAG_BUTTON_BASE..TAG_BUTTON_BASE + 16).contains(&tag) {
+                self.set_current_tag((tag - TAG_BUTTON_BASE) as u8);
+                self.focus_canvas();
+            } else if (TAG_CUSTOM_BASE..TAG_CUSTOM_BASE + 64).contains(&tag) {
+                let idx = (tag - TAG_CUSTOM_BASE) as usize;
+                let name = {
+                    let rt = self.ivars().runtime.borrow();
+                    let current = rt.collection.current_path();
+                    rt.decoded
+                        .as_ref()
+                        .filter(|d| current.as_deref() == Some(d.info.path.as_path()))
+                        .and_then(|d| d.info.finder_tags.get(idx).cloned())
+                };
+                if let Some(name) = name {
+                    self.remove_custom_tag(&name);
+                    self.focus_canvas();
+                }
+            } else if tag == TAG_ALL_BUTTON {
+                self.edit_custom_tags();
+                self.focus_canvas();
+            } else if tag >= SIDEBAR_TAG_BASE {
+                let idx = (tag - SIDEBAR_TAG_BASE) as usize;
+                let action = self.ivars().sidebar_rows.borrow().get(idx).cloned();
+                if let Some(action) = action {
+                    self.handle_sidebar_action(action);
+                    self.focus_canvas();
+                }
+            } else if tag >= SETTING_TAG_BASE {
+                if let Some(control) = SettingControl::from_tag(tag) {
+                    self.handle_setting(control, sender);
+                }
+            } else if let Some(cmd) = Command::from_tag(tag) {
+                self.handle_command(cmd);
+            }
+        }
+
+        #[unsafe(method(settingChanged:))]
+        fn setting_changed(&self, sender: &AnyObject) {
+            self.menu_action(objc2::sel!(menuAction:), sender);
+        }
+
+        #[unsafe(method(slideshowTick:))]
+        fn slideshow_tick(&self, _timer: &AnyObject) {
+            self.slideshow_advance();
+        }
+
+        #[unsafe(method(shimmerTick:))]
+        fn shimmer_tick(&self, _timer: &AnyObject) {
+            let Some(started) = self.ivars().shimmer_started.get() else {
+                self.clear_subject_shimmer();
+                return;
+            };
+            let progress = started.elapsed().as_secs_f64() / SUBJECT_SHIMMER_SECS;
+            if progress >= 1.0 {
+                self.clear_subject_shimmer();
+            } else if let Some(view) = self.ivars().shimmer_view.borrow().as_ref() {
+                view.set_progress(progress);
+            }
+        }
+
+        #[unsafe(method(dismissOcrToast:))]
+        fn dismiss_ocr_toast(&self, _timer: &AnyObject) {
+            if let Some(win) = self.ivars().ocr_toast.borrow_mut().take() {
+                win.orderOut(None);
+            }
+            *self.ivars().ocr_toast_timer.borrow_mut() = None;
+        }
+
+        #[unsafe(method(clearStatus:))]
+        fn clear_status(&self, _timer: &AnyObject) {
+            *self.ivars().status.borrow_mut() = None;
+            self.update_title();
+        }
+
+        /// 滚动位置变化：标记脏，由 0.12s 主线程定时器统一补充可见区缩略图。
+        #[unsafe(method(mediaBoundsChanged:))]
+        fn media_bounds_changed(&self, _notification: &NSNotification) {
+            self.ivars().media_dirty.set(true);
+        }
+
+        #[unsafe(method(hintsFadeStart:))]
+        fn hints_fade_start(&self, _timer: &AnyObject) {
+            if let Some(old) = self.ivars().hints_timer.borrow_mut().take() {
+                old.invalidate();
+            }
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    0.03,
+                    self,
+                    objc2::sel!(hintsFadeTick:),
+                    None,
+                    true,
+                )
+            };
+            *self.ivars().hints_timer.borrow_mut() = Some(timer);
+        }
+
+        #[unsafe(method(hintsFadeTick:))]
+        fn hints_fade_tick(&self, _timer: &AnyObject) {
+            let alpha = {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.hints_alpha = (rt.hints_alpha - 0.06).max(0.0);
+                rt.hints_alpha
+            };
+            if let Some(view) = self.ivars().hints_view.borrow().as_ref() {
+                view.setAlphaValue(alpha);
+                if alpha <= 0.0 {
+                    view.setHidden(true);
+                }
+            }
+            if alpha <= 0.0
+                && let Some(timer) = self.ivars().hints_timer.borrow_mut().take()
+            {
+                timer.invalidate();
+            }
+        }
+
+        #[unsafe(method(fsChangedTick:))]
+        fn fs_changed_tick(&self, _timer: &AnyObject) {
+            // 后台任务结果先落地，再处理文件系统变动。
+            self.task_tick();
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if !rt.fs_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                return;
+            }
+            if let Some(folder) = rt.collection.folder.clone() {
+                let current = rt.collection.current_path();
+                let entries = rt.scan_folder(&folder);
+                rt.collection = crate::domain::collection::Collection::from_entries(
+                    Some(folder),
+                    entries,
+                    rt.prefs.sort_key,
+                    rt.prefs.sort_ascending,
+                    rt.prefs.loop_browsing,
+                    rt.filter_from_prefs(),
+                );
+                if let Some(path) = current {
+                    rt.collection.jump_to(&path);
+                }
+                if rt.collection.entries.is_empty() {
+                    rt.decoded = None;
+                    rt.original = None;
+                    rt.last_error = Some("此文件夹中没有可显示的图片".into());
+                }
+            }
+            drop(rt);
+            self.request_decode();
+            self.redraw();
+            self.refresh_overlays();
+        }
+    }
+);
+
+impl PicasaAppDelegate {
+    fn new(mtm: MainThreadMarker, runtime: SharedRuntime) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
+            runtime,
+            slideshow: RefCell::new(SlideshowTimer::new()),
+            fs_timer: RefCell::new(None),
+            auxiliary_windows: RefCell::new(Vec::new()),
+            tasks: async_tasks::new_queue(),
+            thumb_cache: RefCell::new(ThumbCache::new()),
+            pending_thumbs: RefCell::new(Vec::new()),
+            status: RefCell::new(None),
+            hints_view: RefCell::new(None),
+            hints_sig: Cell::new(0),
+            hints_timer: RefCell::new(None),
+            hints_last_activity: Cell::new(None),
+            media_scroll: RefCell::new(None),
+            media_clip: RefCell::new(None),
+            media_dirty: Cell::new(false),
+            sidebar_view: RefCell::new(None),
+            sidebar_rows: RefCell::new(Vec::new()),
+            sidebar_sig: Cell::new(0),
+            expanded_folders: RefCell::new(BTreeSet::new()),
+            info_view: RefCell::new(None),
+            info_sig: Cell::new(0),
+            bar_view: RefCell::new(None),
+            bar_sig: Cell::new(0),
+            toolbar_view: RefCell::new(None),
+            toolbar_sig: Cell::new(0),
+            prefetch: RefCell::new(None),
+            prefetch_pending: RefCell::new(None),
+            ocr_toast: RefCell::new(None),
+            ocr_toast_timer: RefCell::new(None),
+            slideshow_hud: RefCell::new(None),
+            slideshow_hud_sig: Cell::new(0),
+            empty_view: RefCell::new(None),
+            shimmer_view: RefCell::new(None),
+            shimmer_timer: RefCell::new(None),
+            shimmer_started: Cell::new(None),
+        });
+        unsafe { msg_send![super(this), init] }
+    }
+
+    /// 画布交互（点击、拖动、滚轮、捏合、快捷键）时短暂显示操作提示，
+    /// 静止约 2.2 秒后逐步隐退；连续交互只节流重置计时器。
+    fn show_hints(&self) {
+        let enabled = {
+            let rt = self.ivars().runtime.borrow();
+            rt.prefs.show_hints && rt.hints_visible && rt.chrome_visible && rt.decoded.is_some()
+        };
+        if !enabled {
+            return;
+        }
+        let now = Instant::now();
+        let recently = self
+            .ivars()
+            .hints_last_activity
+            .get()
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(250));
+        if recently {
+            return;
+        }
+        self.ivars().hints_last_activity.set(Some(now));
+        let need_refresh = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.hints_alpha = 1.0;
+            self.ivars().hints_view.borrow().is_none()
+        };
+        if need_refresh {
+            self.refresh_overlays();
+        }
+        if let Some(view) = self.ivars().hints_view.borrow().as_ref() {
+            view.setHidden(false);
+            view.setAlphaValue(1.0);
+        }
+        if let Some(old) = self.ivars().hints_timer.borrow_mut().take() {
+            old.invalidate();
+        }
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                2.2,
+                self,
+                objc2::sel!(hintsFadeStart:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().hints_timer.borrow_mut() = Some(timer);
+    }
+
+    fn start_fs_timer(&self) {
+        let sel = objc2::sel!(fsChangedTick:);
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.12, self, sel, None, true,
+            )
+        };
+        *self.ivars().fs_timer.borrow_mut() = Some(timer);
+    }
+
+    /// 当前查看窗口内容区的完整尺寸（未扣除面板/缩略图栏）。
+    fn content_rect(&self) -> Rect {
+        self.viewer_content()
+            .map(|v| {
+                let s = v.bounds().size;
+                Rect::new(0.0, 0.0, s.width, s.height)
+            })
+            .unwrap_or(Rect::new(0.0, 0.0, 900.0, 640.0))
+    }
+
+    /// 使用当前内容视图尺寸重新计算布局（面板/栅格开关与窗口缩放后调用）。
+    fn reapply_layout(&self) {
+        let Some(content) = self.viewer_content() else {
+            return;
+        };
+        let size = content.bounds().size;
+        let backing = self.current_backing();
+        let screen = self.screen_rect();
+        self.ivars().runtime.borrow_mut().apply_layout(
+            Rect::new(0.0, 0.0, size.width, size.height),
+            screen,
+            backing,
+        );
+    }
+
+    /// 解除旧滚动视图的 bounds 监听并释放引用。
+    fn detach_media_scroll(&self) {
+        if let Some(clip) = self.ivars().media_clip.borrow_mut().take() {
+            let nc = NSNotificationCenter::defaultCenter();
+            unsafe {
+                nc.removeObserver_name_object(
+                    self,
+                    Some(unsafe { NSViewBoundsDidChangeNotification }),
+                    Some(&*clip),
+                );
+            }
+        }
+        *self.ivars().media_scroll.borrow_mut() = None;
+    }
+
+    /// 记录底部缩略图栏滚动视图，并监听滚动以按可见区补缩略图。
+    fn attach_media_scroll(&self, scroll: Retained<NSScrollView>) {
+        self.detach_media_scroll();
+        let clip = scroll.contentView();
+        clip.setPostsBoundsChangedNotifications(true);
+        let nc = NSNotificationCenter::defaultCenter();
+        unsafe {
+            nc.addObserver_selector_name_object(
+                self,
+                objc2::sel!(mediaBoundsChanged:),
+                Some(unsafe { NSViewBoundsDidChangeNotification }),
+                Some(&*clip),
+            );
+        }
+        *self.ivars().media_clip.borrow_mut() = Some(clip.into_super());
+        *self.ivars().media_scroll.borrow_mut() = Some(scroll);
+    }
+
+    /// 只为底部缩略图栏当前可见（含预取边距）的按钮登记后台缩略图任务。
+    fn schedule_visible_media_thumbs(&self) {
+        let Some(scroll) = self.ivars().media_scroll.borrow().clone() else {
+            return;
+        };
+        let Some(doc) = scroll.documentView() else {
+            return;
+        };
+        let clip = scroll.contentView();
+        let visible = clip.bounds();
+        let (thumb_size, paths) = {
+            let rt = self.ivars().runtime.borrow();
+            let paths: Vec<PathBuf> = rt
+                .collection
+                .entries
+                .iter()
+                .map(|e| e.path.clone())
+                .collect();
+            (rt.prefs.thumbnail_size, paths)
+        };
+        let size = thumbnail_size_px(thumb_size);
+        let margin = 280.0;
+        let ax0 = visible.origin.x - margin;
+        let ay0 = visible.origin.y - margin;
+        let ax1 = visible.origin.x + visible.size.width + margin;
+        let ay1 = visible.origin.y + visible.size.height + margin;
+        let mut keys: Vec<ThumbKey> = Vec::new();
+        {
+            let cache = self.ivars().thumb_cache.borrow();
+            let pending = self.ivars().pending_thumbs.borrow();
+            for sub in doc.subviews().iter() {
+                let Some(btn) = sub.downcast_ref::<NSButton>() else {
+                    continue;
+                };
+                let tag = btn.tag();
+                if !(THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+                    continue;
+                }
+                let f = btn.frame();
+                if f.origin.x >= ax1
+                    || f.origin.y >= ay1
+                    || f.origin.x + f.size.width <= ax0
+                    || f.origin.y + f.size.height <= ay0
+                {
+                    continue;
+                }
+                let idx = (tag - THUMB_TAG_BASE) as usize;
+                let Some(path) = paths.get(idx) else {
+                    continue;
+                };
+                let key = (path.clone(), size);
+                if !cache.contains_key(&key) && !pending.contains(&key) && !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+        }
+        if keys.is_empty() {
+            return;
+        }
+        self.schedule_thumbnails(keys);
+    }
+
+    /// 把当前选中的缩略图横向滚动到可见区域中央（仅在超出视口时调整）。
+    fn scroll_selection_into_view(&self) {
+        let Some(scroll) = self.ivars().media_scroll.borrow().clone() else {
+            return;
+        };
+        let Some(doc) = scroll.documentView() else {
+            return;
+        };
+        let index = self.ivars().runtime.borrow().collection.index;
+        let tag = THUMB_TAG_BASE + index as isize;
+        let Some(btn) = doc.subviews().iter().find_map(|sub| {
+            let btn = sub.downcast_ref::<NSButton>()?;
+            (btn.tag() == tag).then(|| btn.frame())
+        }) else {
+            return;
+        };
+        let clip = scroll.contentView();
+        let visible = clip.bounds();
+        let origin = visible.origin;
+        let left = btn.origin.x;
+        let right = btn.origin.x + btn.size.width;
+        if left < origin.x || right > origin.x + visible.size.width {
+            let centered = left - (visible.size.width - btn.size.width) / 2.0;
+            scroll_to(&scroll, centered, origin.y);
+        }
+    }
+
+    /// 底部缩略图栏可见时的方向键：左右（以及上下）切换图片，翻页键跳跃一屏。
+    fn navigate_strip_key(&self, key: &str) {
+        let (len, cur, page) = {
+            let rt = self.ivars().runtime.borrow();
+            let page = (rt.layout.window.width / bar_step(rt.prefs.thumbnail_size))
+                .floor()
+                .max(1.0) as usize;
+            (rt.collection.entries.len(), rt.collection.index, page)
+        };
+        if len == 0 {
+            return;
+        }
+        let cur = cur.min(len - 1);
+        let target = match key {
+            "Left" | "Up" => cur.saturating_sub(1),
+            "Right" | "Down" => (cur + 1).min(len - 1),
+            "Home" => 0,
+            "End" => len - 1,
+            "PageUp" => cur.saturating_sub(page),
+            "PageDown" => (cur + page).min(len - 1),
+            _ => cur,
+        };
+        if target != cur {
+            self.advance_and_decode(|rt| {
+                rt.collection.index = target;
+                rt.edit = Default::default();
+            });
+        }
+    }
+
+    fn sidebar_scroll_offset(&self) -> f64 {
+        self.ivars()
+            .sidebar_view
+            .borrow()
+            .as_ref()
+            .and_then(|root| {
+                root.subviews().iter().find_map(|sub| {
+                    let scroll = sub.downcast_ref::<NSScrollView>()?;
+                    Some(scroll.contentView().bounds().origin.y)
+                })
+            })
+            .unwrap_or(0.0)
+    }
+
+    fn set_sidebar_scroll(&self, y: f64) {
+        if let Some(root) = self.ivars().sidebar_view.borrow().as_ref()
+            && let Some(scroll) = root
+                .subviews()
+                .iter()
+                .find_map(|sub| sub.clone().downcast::<NSScrollView>().ok())
+        {
+            scroll_to(&scroll, 0.0, y);
+        }
+    }
+
+    fn resize_sidebar(&self, h: f64) {
+        if let Some(root) = self.ivars().sidebar_view.borrow().as_ref() {
+            root.setFrame(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(SIDEBAR_WIDTH, h),
+            ));
+            if let Some(scroll) = root
+                .subviews()
+                .iter()
+                .find_map(|sub| sub.clone().downcast::<NSScrollView>().ok())
+            {
+                scroll.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(SIDEBAR_WIDTH, h),
+                ));
+            }
+        }
+    }
+
+    /// 窗口标题：显示当前文件名与序号（有临时状态提示时不覆盖）。
+    fn update_title(&self) {
+        if self.ivars().status.borrow().is_some() {
+            return;
+        }
+        let title = {
+            let rt = self.ivars().runtime.borrow();
+            match rt.collection.current() {
+                Some(entry) => format!(
+                    "{}  —  {} / {}",
+                    entry.file_name(),
+                    rt.collection.index + 1,
+                    rt.collection.entries.len()
+                ),
+                None => "Picasa".to_owned(),
+            }
+        };
+        if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
+            win.setTitle(&NSString::from_str(&title));
+        }
+    }
+
+    /// 点击工具栏/侧栏/缩略图后把键盘焦点还给画布，保证方向键继续可用。
+    fn focus_canvas(&self) {
+        if let Some(content) = self.viewer_content()
+            && let Some(win) = self.ivars().runtime.borrow().window.clone()
+        {
+            win.makeFirstResponder(Some(&content));
+        }
+    }
+
+    /// 启动时的窗口矩形：优先恢复上次保存的位置与大小（屏幕变化时夹回可见区），
+    /// 否则使用默认居中尺寸。
+    fn initial_window_rect(&self) -> Rect {
+        let saved = self.ivars().runtime.borrow().prefs.window_geometry;
+        if let Some(g) = saved
+            && g.x.is_finite()
+            && g.y.is_finite()
+            && g.width.is_finite()
+            && g.height.is_finite()
+            && g.width >= 480.0
+            && g.height >= 360.0
+        {
+            let rect = Rect::new(g.x, g.y, g.width, g.height);
+            let screens: Vec<Rect> = NSScreen::screens(self.mtm())
+                .iter()
+                .map(|s| {
+                    let f = s.visibleFrame();
+                    Rect::new(f.origin.x, f.origin.y, f.size.width, f.size.height)
+                })
+                .collect();
+            // 至少与某块屏幕有足够重叠才认为位置仍可用（避免窗口跑到已拔掉的显示器上）。
+            let visible = screens.iter().any(|s| {
+                let ix = (rect.x + rect.width).min(s.x + s.width) - rect.x.max(s.x);
+                let iy = (rect.y + rect.height).min(s.y + s.height) - rect.y.max(s.y);
+                ix >= 160.0 && iy >= 120.0
+            });
+            if visible {
+                return rect;
+            }
+            let main = self.screen_rect();
+            let w = rect.width.min(main.width);
+            let h = rect.height.min(main.height);
+            let x = rect.x.clamp(main.x, (main.x + main.width - w).max(main.x));
+            let y = rect.y.clamp(main.y, (main.y + main.height - h).max(main.y));
+            return Rect::new(x, y, w, h);
+        }
+        self.default_window_rect()
+    }
+
+    /// 记录主窗口位置与内容区尺寸，供下次启动恢复（全屏/最小化期间跳过）。
+    fn save_window_geometry(&self, win: &NSWindow) {
+        if win.isMiniaturized() || win.styleMask().contains(NSWindowStyleMask::FullScreen) {
+            return;
+        }
+        let frame = win.frame();
+        let content_size = win
+            .contentView()
+            .map(|v| v.bounds().size)
+            .unwrap_or(frame.size);
+        if content_size.width < 320.0 || content_size.height < 240.0 {
+            return;
+        }
+        let geometry = WindowGeometry {
+            x: frame.origin.x,
+            y: frame.origin.y,
+            width: content_size.width,
+            height: content_size.height,
+        };
+        let mut rt = self.ivars().runtime.borrow_mut();
+        if rt.prefs.window_geometry != Some(geometry) {
+            rt.prefs.window_geometry = Some(geometry);
+            rt.save_prefs();
+        }
+    }
+
+    /// 默认窗口尺寸：足够宽的看图/资源管理布局，并按当前屏幕收敛。
+    fn default_window_rect(&self) -> Rect {
+        let screen = self.screen_rect();
+        let w = 1320.0_f64.min((screen.width - 60.0).max(720.0));
+        let h = 840.0_f64.min((screen.height - 60.0).max(520.0));
+        Rect::new(
+            screen.x + (screen.width - w) / 2.0,
+            screen.y + (screen.height - h) / 2.0,
+            w,
+            h,
+        )
+    }
+
+    /// 打开文件夹并进入「侧栏 + 底部缩略图」浏览模式，显示第一张图片。
+    fn open_folder_ui(&self, path: &Path, adopt_root: bool, mtm: MainThreadMarker) {
+        if self.ivars().runtime.borrow().slideshow_active {
+            self.stop_slideshow(false);
+        }
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.open_folder(path);
+            // 不强制改变侧栏开关：保持用户当前选择（开关状态本身持久化）。
+            rt.prefs.show_bottom_thumbnails = true;
+            if adopt_root {
+                rt.workspace_root = Some(path.to_path_buf());
+                self.ivars().expanded_folders.borrow_mut().clear();
+            }
+            rt.refresh_watcher();
+            rt.save_prefs();
+        }
+        self.ivars()
+            .expanded_folders
+            .borrow_mut()
+            .insert(path.to_path_buf());
+        if self.ivars().runtime.borrow().window.is_none() {
+            let rect = self.initial_window_rect();
+            self.create_viewer_window(mtm, rect);
+        } else {
+            self.reapply_layout();
+        }
+        self.request_decode();
+        self.redraw();
+        self.refresh_overlays();
+    }
+
+    fn handle_sidebar_action(&self, action: SidebarAction) {
+        let mtm = self.mtm();
+        match action {
+            SidebarAction::OpenFile => {
+                if let Some(p) = dialog::open_image_panel() {
+                    self.open_path(&p, false, mtm);
+                }
+            }
+            SidebarAction::OpenFolder => {
+                if let Some(p) = dialog::open_folder_panel() {
+                    self.open_folder_ui(&p, true, mtm);
+                }
+            }
+            SidebarAction::OpenRecentFile(p) => self.open_sidebar_file(&p, mtm),
+            SidebarAction::OpenRecentFolder(p) => self.open_folder_ui(&p, true, mtm),
+            SidebarAction::OpenTreeFolder(p) => self.open_folder_ui(&p, false, mtm),
+            SidebarAction::OpenTreeImage(p) => self.open_sidebar_file(&p, mtm),
+            SidebarAction::ToggleFolder(p) => {
+                let mut expanded = self.ivars().expanded_folders.borrow_mut();
+                if !expanded.remove(&p) {
+                    expanded.insert(p);
+                }
+                drop(expanded);
+                self.refresh_overlays();
+            }
+            SidebarAction::ClearRecent => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.recent_files.clear();
+                rt.prefs.recent_folders.clear();
+                rt.save_prefs();
+                drop(rt);
+                self.refresh_overlays();
+            }
+        }
+    }
+
+    /// 侧栏文件点击：仅打开当前可预览的格式；不可预览时给出状态提示（按钮本身也已禁用）。
+    fn open_sidebar_file(&self, path: &Path, mtm: MainThreadMarker) {
+        if !imageio::is_browsable_image(path) {
+            let lang = self.ivars().runtime.borrow().prefs.language;
+            self.set_status(match lang {
+                Language::SimplifiedChinese => "此文件类型暂不支持预览",
+                Language::TraditionalChinese => "此檔案類型暫不支援預覽",
+                Language::English => "Preview not supported for this file type",
+            });
+            return;
+        }
+        self.open_path(path, false, mtm);
+    }
+
+    fn apply_sidebar_selection(&self, current_path: Option<&Path>, current_folder: Option<&Path>) {
+        let Some(root) = self.ivars().sidebar_view.borrow().clone() else {
+            return;
+        };
+        let rows = self.ivars().sidebar_rows.borrow().clone();
+        walk_sidebar_buttons(&root, &rows, current_path, current_folder);
+    }
+
+    fn screen_rect(&self) -> Rect {
+        let frame = NSScreen::mainScreen(self.mtm())
+            .map(|s| s.visibleFrame())
+            .unwrap_or(NSRect::new(
+                NSPoint::new(0.0, 0.0),
+                NSSize::new(1440.0, 900.0),
+            ));
+        Rect::new(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        )
+    }
+
+    /// 当前内容的屏幕缩放因子（Retina 为 2.0）。
+    fn current_backing(&self) -> f64 {
+        {
+            let rt = self.ivars().runtime.borrow();
+            if let Some(w) = rt.window.as_ref() {
+                let b = w.backingScaleFactor();
+                if b > 0.0 {
+                    return b;
+                }
+            }
+        }
+        NSScreen::mainScreen(self.mtm())
+            .map(|s| s.backingScaleFactor())
+            .filter(|b| *b > 0.0)
+            .unwrap_or(2.0)
+    }
+
+    fn redraw(&self) {
+        {
+            let rt = self.ivars().runtime.borrow();
+            if let Some(win) = rt.window.as_ref()
+                && let Some(content) = win.contentView()
+            {
+                content.setNeedsDisplay(true);
+            }
+        }
+        self.maybe_request_detail();
+        self.maybe_request_hd();
+    }
+
+    /// 放大到超过显示层分辨率时，在后台按需生成更大细节代理；
+    /// 生成完成前仍用显示层绘制，主线程不做任何同步重采样。
+    fn maybe_request_detail(&self) {
+        let Some((path, generation, max_px, from_image)) = ({
+            let rt = self.ivars().runtime.borrow();
+            let Some(decoded) = rt.decoded.as_ref() else {
+                return;
+            };
+            let Some(max_px) = decoded.detail_px else {
+                return;
+            };
+            if decoded.detail.is_some() || rt.detail_requested {
+                return;
+            }
+            let backing = rt
+                .window
+                .as_ref()
+                .map(|w| w.backingScaleFactor())
+                .unwrap_or(2.0);
+            let display_w = imageio::image_size(&decoded.display).0 as f64;
+            // 目标显示像素不超过显示层分辨率时无需细节层。
+            if rt.layout.image.width * backing <= display_w * 1.05 {
+                return;
+            }
+            let Some(path) = rt.collection.current_path() else {
+                return;
+            };
+            let from_image = if rt.edited_since_load {
+                Some(decoded.image.clone())
+            } else {
+                None
+            };
+            Some((path, rt.detail_generation, max_px, from_image))
+        }) else {
+            return;
+        };
+        self.ivars().runtime.borrow_mut().detail_requested = true;
+        match from_image {
+            Some(image) => async_tasks::detail_proxy_from_image(
+                &self.ivars().tasks,
+                path,
+                generation,
+                async_tasks::SendImage(image),
+                max_px,
+            ),
+            None => async_tasks::detail_proxy(&self.ivars().tasks, path, generation, max_px),
+        }
+    }
+
+    /// 超大图放大到细节代理分辨率仍不够时，按需提升到原图清晰度：
+    /// 1. 首次在后台构建全分辨率解码位图（只做一次）；
+    /// 2. 之后每次视口变化，从原图裁出「可见区 + 20% 缓冲」按屏幕像素 1:1 渲染成
+    ///    视口补丁（后台线程，通常几十毫秒），主线程只绘制视口大小的位图。
+    ///
+    /// 请求期间继续用显示层/细节层绘制，不阻塞主线程；平移小幅移动可直接复用缓冲补丁。
+    fn maybe_request_hd(&self) {
+        enum Action {
+            FullHd {
+                path: PathBuf,
+                generation: u64,
+                long_side: usize,
+            },
+            Patch {
+                path: PathBuf,
+                generation: u64,
+                full: CFRetained<CGImage>,
+                source: (f64, f64, f64, f64),
+                out_w: usize,
+                out_h: usize,
+            },
+        }
+        let backing = self.current_backing();
+        let action = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let win = rt.layout.window;
+            let (vw, vh) = (win.width, win.height);
+            if vw < 1.0 || vh < 1.0 {
+                return;
+            }
+            let (detail_px, iw, ih, edited, edited_image) = {
+                let Some(d) = rt.decoded.as_ref() else {
+                    return;
+                };
+                let Some(dp) = d.detail_px else {
+                    return;
+                };
+                // 切图后台解码尚未完成：旧图不参与新图的请求，避免无谓的全图解码
+                if rt.collection.current_path().as_deref() != Some(d.info.path.as_path()) {
+                    return;
+                }
+                let edited = rt.edited_since_load;
+                (
+                    dp,
+                    d.info.pixel_width as f64,
+                    d.info.pixel_height as f64,
+                    edited,
+                    edited.then(|| d.image.clone()),
+                )
+            };
+            if iw <= 0.0 || ih <= 0.0 {
+                return;
+            }
+            let img = rt.layout.image;
+            // 视口内可见的图像部分（视图坐标，左上原点）
+            let vx0 = img.x.max(0.0);
+            let vy0 = img.y.max(0.0);
+            let vx1 = (img.x + img.width).min(vw);
+            let vy1 = (img.y + img.height).min(vh);
+            if vx1 - vx0 < 1.0 || vy1 - vy0 < 1.0 {
+                return;
+            }
+            let sx = img.width / iw; // 每个原图像素占用的屏幕点数
+            let sy = img.height / ih;
+            if sx <= 0.0 || sy <= 0.0 {
+                return;
+            }
+            // 细节代理的分辨率上限；屏幕需求未超过它时，细节层已足够清晰
+            let (dw, dh) = tier_dims(iw, ih, detail_px);
+            if img.width * backing <= dw * 1.05 && img.height * backing <= dh * 1.05 {
+                return;
+            }
+            let Some(path) = rt.collection.current_path() else {
+                return;
+            };
+            let generation = rt.hd_generation;
+            if !edited && rt.full_hd.is_none() {
+                if rt.full_hd_failed || rt.full_hd_requested {
+                    return;
+                }
+                rt.full_hd_requested = true;
+                Action::FullHd {
+                    path,
+                    generation,
+                    long_side: iw.max(ih).round() as usize,
+                }
+            } else {
+                if rt.patch_failed {
+                    return;
+                }
+                // 当前可见的原图区域（原图像素坐标，左上原点）
+                let need_x0 = (vx0 - img.x) / sx;
+                let need_y0 = (vy0 - img.y) / sy;
+                let need_w = (vx1 - vx0) / sx;
+                let need_h = (vy1 - vy0) / sy;
+                let tol = (need_w.max(need_h) * 0.002 + 0.5).min(4.0);
+                if let Some(p) = rt.patch.as_ref() {
+                    let (px, py, pw, ph) = p.source;
+                    let covers = px <= need_x0 + tol
+                        && py <= need_y0 + tol
+                        && px + pw >= need_x0 + need_w - tol
+                        && py + ph >= need_y0 + need_h - tol;
+                    let (pw_px, ph_px) = imageio::image_size(&p.image);
+                    let density_x = pw_px as f64 / pw.max(1.0);
+                    let density_y = ph_px as f64 / ph.max(1.0);
+                    let want_x = sx * backing;
+                    let want_y = sy * backing;
+                    if covers && density_x >= want_x * 0.97 && density_y >= want_y * 0.97 {
+                        return;
+                    }
+                }
+                if rt.patch_requested {
+                    return;
+                }
+                // 可见区四周留缓冲：小幅平移可直接复用已有补丁；像素过多时缩小缓冲
+                let mut spec = None;
+                for factor in [1.0f64, 0.4, 0.0] {
+                    let pad_x = ((vx1 - vx0) * 0.20 * factor).clamp(0.0, 320.0);
+                    let pad_y = ((vy1 - vy0) * 0.20 * factor).clamp(0.0, 240.0);
+                    let tx0 = (vx0 - pad_x).max(img.x).max(0.0);
+                    let ty0 = (vy0 - pad_y).max(img.y).max(0.0);
+                    let tx1 = (vx1 + pad_x).min(img.x + img.width).min(vw);
+                    let ty1 = (vy1 + pad_y).min(img.y + img.height).min(vh);
+                    if tx1 - tx0 < 1.0 || ty1 - ty0 < 1.0 {
+                        continue;
+                    }
+                    let out_w = ((tx1 - tx0) * backing).round().max(1.0) as usize;
+                    let out_h = ((ty1 - ty0) * backing).round().max(1.0) as usize;
+                    if (out_w as u64) * (out_h as u64) <= PATCH_MAX_PIXELS {
+                        spec = Some((tx0, ty0, tx1, ty1, out_w, out_h));
+                        break;
+                    }
+                }
+                let Some((tx0, ty0, tx1, ty1, out_w, out_h)) = spec else {
+                    return;
+                };
+                let source = (
+                    (tx0 - img.x) / sx,
+                    (ty0 - img.y) / sy,
+                    (tx1 - tx0) / sx,
+                    (ty1 - ty0) / sy,
+                );
+                let full = if let Some(img) = edited_image {
+                    img
+                } else {
+                    let Some(full) = rt.full_hd.clone() else {
+                        return;
+                    };
+                    full
+                };
+                rt.patch_requested = true;
+                Action::Patch {
+                    path,
+                    generation,
+                    full,
+                    source,
+                    out_w,
+                    out_h,
+                }
+            }
+        };
+        match action {
+            Action::FullHd {
+                path,
+                generation,
+                long_side,
+            } => {
+                async_tasks::full_resolution(&self.ivars().tasks, path, generation, long_side);
+            }
+            Action::Patch {
+                path,
+                generation,
+                full,
+                source,
+                out_w,
+                out_h,
+            } => {
+                async_tasks::viewport_patch(
+                    &self.ivars().tasks,
+                    path,
+                    generation,
+                    async_tasks::SendImage(full),
+                    source,
+                    out_w,
+                    out_h,
+                );
+            }
+        }
+    }
+
+    fn create_viewer_window(&self, mtm: MainThreadMarker, rect: Rect) -> Retained<NSWindow> {
+        let window = unsafe {
+            NSWindow::initWithContentRect_styleMask_backing_defer(
+                NSWindow::alloc(mtm),
+                NSRect::new(
+                    NSPoint::new(rect.x, rect.y),
+                    NSSize::new(rect.width, rect.height),
+                ),
+                NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::Miniaturizable
+                    | NSWindowStyleMask::Resizable,
+                NSBackingStoreType::Buffered,
+                false,
+            )
+        };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setTitle(&NSString::from_str("Picasa"));
+        window.setDelegate(Some(ProtocolObject::from_ref(self)));
+        // 不启用系统背景拖窗：在图片上拖拽用于平移图片，画布空白处的窗口移动由鼠标事件自行处理，
+        // 避免系统抢占鼠标导致拖拽图片时整窗跟着移动。
+        window.setMovableByWindowBackground(false);
+
+        let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(rect.width, rect.height));
+        let view = unsafe {
+            PicasaContentView::initWithFrame(
+                PicasaContentView::alloc(mtm),
+                content,
+                self.ivars().runtime.clone(),
+            )
+        };
+        window.setContentView(Some(&view));
+        window.makeFirstResponder(Some(&view));
+
+        let backing = self.current_backing();
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.window = Some(window.clone());
+            rt.apply_layout(
+                Rect::new(0.0, 0.0, rect.width, rect.height),
+                self.screen_rect(),
+                backing,
+            );
+        }
+        window.makeKeyAndOrderFront(None);
+        self.refresh_overlays();
+        window
+    }
+
+    fn open_path(&self, path: &Path, as_pin: bool, mtm: MainThreadMarker) {
+        if !as_pin && self.ivars().runtime.borrow().slideshow_active {
+            self.stop_slideshow(false);
+        }
+        self.ivars().prefetch.borrow_mut().take();
+        self.ivars().prefetch_pending.borrow_mut().take();
+        if path.is_dir() {
+            self.open_folder_ui(path, true, mtm);
+            return;
+        }
+        let pin_image = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            // 贴图需要立刻拿到图像，保留同步解码；看图窗口走后台解码。
+            let result = if as_pin {
+                rt.open_image(path)
+            } else {
+                rt.open_image_meta(path)
+            };
+            match result {
+                Ok(()) => {
+                    rt.refresh_watcher();
+                    if !as_pin {
+                        // 打开图片不改变左侧边栏与信息面板的开关状态（由用户开关并持久化）。
+                        rt.save_prefs();
+                    }
+                    // 贴图窗口同样只绘制显示代理，避免超大图在贴图里缩放卡顿。
+                    rt.decoded.as_ref().map(|d| d.display.clone())
+                }
+                Err(e) => {
+                    rt.last_error = Some(e.to_string());
+                    None
+                }
+            }
+        };
+        if as_pin {
+            if let Some(img) = pin_image {
+                self.create_pin_window(img, mtm);
+            }
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            self.ivars()
+                .expanded_folders
+                .borrow_mut()
+                .insert(parent.to_path_buf());
+        }
+        if self.ivars().runtime.borrow().window.is_none() {
+            let rect = self.initial_window_rect();
+            self.create_viewer_window(mtm, rect);
+        } else {
+            self.reapply_layout();
+            self.redraw();
+            self.refresh_overlays();
+        }
+        self.request_decode();
+    }
+
+    /// 只更新缩略图按钮与侧栏行的选中态，避免翻页时重建整套控件。
+    fn update_selection(&self) {
+        let Some(content) = self.viewer_content() else {
+            return;
+        };
+        let (index, current_path, current_folder, sidebar_visible) = {
+            let rt = self.ivars().runtime.borrow();
+            (
+                rt.collection.index,
+                rt.collection.current_path(),
+                rt.collection.folder.clone(),
+                rt.prefs.sidebar_visible,
+            )
+        };
+        let mut buttons = Vec::new();
+        collect_thumb_buttons(&content, &mut buttons);
+        for btn in buttons {
+            let selected = btn.tag() - THUMB_TAG_BASE == index as isize;
+            crate::ui::thumbnail_bar::style_selection(&btn, selected);
+        }
+        if sidebar_visible {
+            self.apply_sidebar_selection(current_path.as_deref(), current_folder.as_deref());
+        }
+        self.scroll_selection_into_view();
+        self.update_title();
+    }
+
+    fn viewer_content(&self) -> Option<Retained<NSView>> {
+        self.ivars()
+            .runtime
+            .borrow()
+            .window
+            .clone()
+            .and_then(|w| w.contentView())
+    }
+
+    /// 把已完成的缩略图回填到现存按钮上（不重建视图）。
+    fn apply_cached_thumbnails(&self) {
+        let Some(content) = self.viewer_content() else {
+            return;
+        };
+        let rt = self.ivars().runtime.borrow();
+        let cache = self.ivars().thumb_cache.borrow();
+        let points = rt.prefs.thumbnail_size;
+        let size = thumbnail_size_px(points);
+        let mut buttons = Vec::new();
+        collect_thumb_buttons(&content, &mut buttons);
+        for btn in buttons {
+            let idx = (btn.tag() - THUMB_TAG_BASE) as usize;
+            let Some(path) = rt.collection.entries.get(idx).map(|e| e.path.clone()) else {
+                continue;
+            };
+            if let Some(cg) = cache.get(&(path, size)) {
+                apply_thumbnail(&btn, cg, points);
+            }
+        }
+    }
+
+    /// 提交一批缩略图生成任务，已在途或已缓存的键会去重。
+    fn schedule_thumbnails(&self, keys: Vec<ThumbKey>) {
+        let cache = self.ivars().thumb_cache.borrow();
+        let mut pending = self.ivars().pending_thumbs.borrow_mut();
+        let fresh: Vec<ThumbKey> = keys
+            .into_iter()
+            .filter(|k| !cache.contains_key(k) && !pending.contains(k))
+            .collect();
+        if fresh.is_empty() {
+            return;
+        }
+        pending.extend(fresh.iter().cloned());
+        drop(pending);
+        drop(cache);
+        async_tasks::thumbnail_batch(&self.ivars().tasks, fresh);
+    }
+
+    fn set_status(&self, text: &str) {
+        *self.ivars().status.borrow_mut() = Some(text.to_string());
+        if let Some(win) = self.ivars().runtime.borrow().window.clone() {
+            win.setTitle(&NSString::from_str(&format!("Picasa — {text}")));
+        }
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                3.0,
+                self,
+                objc2::sel!(clearStatus:),
+                None,
+                false,
+            )
+        };
+    }
+
+    /// 后台任务结果落地（由定时器在主线程调用）。
+    fn task_tick(&self) {
+        // 偏好去抖写盘：即使没有后台任务也要检查。
+        self.ivars().runtime.borrow().flush_prefs();
+        if self.ivars().media_dirty.replace(false) {
+            self.schedule_visible_media_thumbs();
+        }
+        let results = async_tasks::drain(&self.ivars().tasks);
+        if results.is_empty() {
+            return;
+        }
+        let content_size = self.viewer_content().map(|v| v.bounds().size);
+        let mut thumb_done = false;
+        let mut decode_done = false;
+        let mut detail_done = false;
+        let mut hd_done = false;
+        let screen = self.screen_rect();
+        let backing = self.current_backing();
+        for result in results {
+            match result {
+                Ok(Payload::Thumbnail { path, size, image }) => {
+                    let key = (path, size);
+                    self.ivars()
+                        .thumb_cache
+                        .borrow_mut()
+                        .insert(key.clone(), image.0);
+                    self.ivars()
+                        .pending_thumbs
+                        .borrow_mut()
+                        .retain(|k| k != &key);
+                    thumb_done = true;
+                }
+                Ok(Payload::Decoded { path, decoded }) => {
+                    let decoded = (*decoded).0;
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.collection.current_path().as_deref() == Some(path.as_path()) {
+                        rt.original = Some(decoded.image.clone());
+                        rt.decoded = Some(decoded);
+                        rt.frame_index = 0;
+                        rt.detail_requested = false;
+                        rt.edited_since_load = false;
+                        rt.detail_generation = rt.detail_generation.wrapping_add(1);
+                        rt.reset_for_new_image();
+                        if rt.slideshow_active {
+                            // 幻灯片始终按适应窗口展示，不受用户全局缩放模式影响。
+                            rt.zoom_override = Some(ZoomMode::FitWindow);
+                            rt.free_zoom = None;
+                        }
+                        rt.last_error = None;
+                        if let Some(size) = content_size {
+                            rt.apply_layout(
+                                Rect::new(0.0, 0.0, size.width, size.height),
+                                screen,
+                                backing,
+                            );
+                        }
+                        decode_done = true;
+                    }
+                }
+                Ok(Payload::Detail {
+                    path,
+                    generation,
+                    image,
+                }) => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.detail_generation == generation
+                        && rt.collection.current_path().as_deref() == Some(path.as_path())
+                        && let Some(decoded) = rt.decoded.as_mut()
+                    {
+                        decoded.detail = Some(image.0);
+                        detail_done = true;
+                    }
+                }
+                Ok(Payload::FullHd {
+                    path,
+                    generation,
+                    image,
+                }) => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.hd_generation == generation
+                        && rt.collection.current_path().as_deref() == Some(path.as_path())
+                    {
+                        rt.full_hd = Some(image.0);
+                        rt.full_hd_requested = false;
+                        hd_done = true;
+                    }
+                }
+                Ok(Payload::Viewport {
+                    path,
+                    generation,
+                    image,
+                    source,
+                }) => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.hd_generation == generation
+                        && rt.collection.current_path().as_deref() == Some(path.as_path())
+                    {
+                        rt.patch_requested = false;
+                        rt.patch = Some(ViewportPatch {
+                            image: image.0,
+                            source,
+                        });
+                        hd_done = true;
+                    }
+                }
+                Ok(Payload::OcrText(text)) => {
+                    self.deliver_ocr(text);
+                }
+                Ok(Payload::Prefetched { path, decoded }) => {
+                    let still_needed =
+                        self.ivars().prefetch_pending.borrow().as_deref() == Some(path.as_path());
+                    if still_needed {
+                        self.ivars().prefetch_pending.borrow_mut().take();
+                        if self.ivars().runtime.borrow().slideshow_active {
+                            *self.ivars().prefetch.borrow_mut() = Some((path, (*decoded).0));
+                        }
+                    }
+                }
+                Ok(Payload::Subject(image)) => {
+                    if let Err(e) = clipboard::copy_image(&image.0) {
+                        self.set_status(&format!("拷贝对象失败：{e}"));
+                    } else {
+                        self.set_status("已拷贝对象到剪贴板");
+                    }
+                }
+                Err(e) => {
+                    if e.is_empty() {
+                        continue;
+                    }
+                    if e.starts_with("细节代理") {
+                        self.ivars().runtime.borrow_mut().detail_requested = false;
+                    } else if e.starts_with("全尺寸位图") {
+                        let mut rt = self.ivars().runtime.borrow_mut();
+                        rt.full_hd_requested = false;
+                        rt.full_hd_failed = true;
+                    } else if e.starts_with("高清补丁") {
+                        let mut rt = self.ivars().runtime.borrow_mut();
+                        rt.patch_requested = false;
+                        rt.patch_failed = true;
+                    } else if e.contains("文字识别") || e.contains("Vision") {
+                        self.show_ocr_toast(&e);
+                    }
+                    self.set_status(&e);
+                }
+            }
+        }
+        if thumb_done {
+            self.apply_cached_thumbnails();
+        }
+        if decode_done {
+            self.redraw();
+            self.refresh_overlays();
+        } else if detail_done || hd_done {
+            self.redraw();
+        }
+        if decode_done && self.ivars().runtime.borrow().slideshow_active {
+            self.prefetch_slideshow_next();
+        }
+    }
+
+    /// 主图解码改为后台执行；主线程先只更新集合索引与界面状态。
+    /// 在图片显示区域上播放「拷贝对象」光影扫描动画；重复触发会重新开始。
+    fn start_subject_shimmer(&self) {
+        self.clear_subject_shimmer();
+        let Some(content) = self.viewer_content() else {
+            return;
+        };
+        let bounds = content.bounds();
+        let target = {
+            let rt = self.ivars().runtime.borrow();
+            if rt.decoded.is_none() {
+                return;
+            }
+            let img = rt.layout.image;
+            if img.width <= 8.0 || img.height <= 8.0 {
+                return;
+            }
+            let x = rt.canvas_left + img.x;
+            let y = bounds.size.height - img.y - img.height;
+            // 裁剪到窗口内容区，避免图片放大后溢出覆盖侧栏/工具栏。
+            let x0 = x.max(0.0);
+            let y0 = y.max(0.0);
+            let x1 = (x + img.width).min(bounds.size.width);
+            let y1 = (y + img.height).min(bounds.size.height);
+            if x1 - x0 <= 8.0 || y1 - y0 <= 8.0 {
+                return;
+            }
+            NSRect::new(NSPoint::new(x0, y0), NSSize::new(x1 - x0, y1 - y0))
+        };
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let view = build_shimmer(target, mtm);
+        content.addSubview(&view);
+        *self.ivars().shimmer_view.borrow_mut() = Some(view);
+        self.ivars().shimmer_started.set(Some(Instant::now()));
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                1.0 / 50.0,
+                self,
+                objc2::sel!(shimmerTick:),
+                None,
+                true,
+            )
+        };
+        *self.ivars().shimmer_timer.borrow_mut() = Some(timer);
+    }
+
+    /// 停止并移除光影扫描动画。
+    fn clear_subject_shimmer(&self) {
+        if let Some(timer) = self.ivars().shimmer_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        if let Some(view) = self.ivars().shimmer_view.borrow_mut().take() {
+            unsafe { view.removeFromSuperview() };
+        }
+        self.ivars().shimmer_started.set(None);
+    }
+
+    fn request_decode(&self) {
+        self.clear_subject_shimmer();
+        let path = self.ivars().runtime.borrow().collection.current_path();
+        if let Some(path) = path {
+            async_tasks::decode_image(&self.ivars().tasks, path);
+        }
+    }
+
+    /// 只改变集合状态，解码交给后台线程，避免翻页时主线程阻塞。
+    fn advance_and_decode<F>(&self, f: F)
+    where
+        F: FnOnce(&mut Runtime),
+    {
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            f(&mut rt);
+        }
+        self.request_decode();
+        self.redraw();
+        self.refresh_overlays();
+    }
+
+    /// 按组件签名增量刷新窗口上的侧栏、EXIF 面板、缩略图栏、工具栏、提示与标签。
+    /// 只有结构变化（开关、目录、窗口尺寸等）才重建对应组件，翻页只更新选中态。
+    fn refresh_overlays(&self) {
+        let Some(content) = self.viewer_content() else {
+            return;
+        };
+        let bounds = content.bounds();
+        let (w, h) = (bounds.size.width, bounds.size.height);
+
+        let (
+            sidebar_visible,
+            info_visible,
+            chrome_visible,
+            hints_visible,
+            hints_alpha,
+            slideshow_active,
+            slideshow_paused,
+            prefs,
+            paths,
+            index,
+            folder,
+            workspace_root,
+            info,
+            detail_gen,
+            current_path,
+            current_color_tag,
+            empty,
+        ) = {
+            let rt = self.ivars().runtime.borrow();
+            (
+                rt.prefs.sidebar_visible,
+                rt.prefs.info_visible,
+                rt.chrome_visible,
+                rt.hints_visible,
+                rt.hints_alpha,
+                rt.slideshow_active,
+                rt.slideshow_paused,
+                rt.prefs.clone(),
+                rt.collection
+                    .entries
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect::<Vec<PathBuf>>(),
+                rt.collection.index,
+                rt.collection.folder.clone(),
+                rt.workspace_root.clone(),
+                rt.decoded.as_ref().map(|d| d.info.clone()),
+                rt.detail_generation,
+                rt.collection.current_path(),
+                rt.collection
+                    .current()
+                    .map(|e| e.color_tag.code())
+                    .unwrap_or(0),
+                rt.collection.entries.is_empty(),
+            )
+        };
+        let lang = lang_code(prefs.language);
+        // 幻灯片播放时进入沉浸演示：隐藏侧栏/信息面板/缩略图/工具栏与提示。
+        let sidebar_visible = sidebar_visible && !slideshow_active;
+        let toolbar_visible = chrome_visible && prefs.show_toolbar && !slideshow_active;
+        let panel_visible =
+            (info_visible || prefs.tags_panel_visible) && info.is_some() && !slideshow_active;
+        let bar_visible = prefs.show_bottom_thumbnails && !empty && !slideshow_active;
+        let left = if sidebar_visible { SIDEBAR_WIDTH } else { 0.0 };
+        let right = if panel_visible { INFO_PANEL_WIDTH } else { 0.0 };
+        let bar_h = if bar_visible {
+            bar_height(prefs.thumbnail_size)
+        } else {
+            0.0
+        };
+        let canvas_w = (w - left - right).max(1.0);
+        let canvas_h = (h - bar_h).max(1.0);
+        let top_inset = if toolbar_visible {
+            TOOLBAR_HEIGHT + TOOLBAR_MARGIN * 2.0 + 6.0
+        } else {
+            12.0
+        };
+
+        // ---- 左侧边栏 ----
+        if sidebar_visible {
+            let (expanded, sig) = {
+                let expanded = self.ivars().expanded_folders.borrow().clone();
+                let mut hasher = DefaultHasher::new();
+                prefs.recent_files.hash(&mut hasher);
+                prefs.recent_folders.hash(&mut hasher);
+                lang.hash(&mut hasher);
+                workspace_root.hash(&mut hasher);
+                folder.hash(&mut hasher);
+                paths.len().hash(&mut hasher);
+                for p in &expanded {
+                    p.hash(&mut hasher);
+                }
+                top_inset.to_bits().hash(&mut hasher);
+                (expanded, hasher.finish())
+            };
+            if sig != self.ivars().sidebar_sig.get() || self.ivars().sidebar_view.borrow().is_none()
+            {
+                let scroll_y = self.sidebar_scroll_offset();
+                let (view, rows) = build_sidebar(
+                    &prefs,
+                    SIDEBAR_WIDTH,
+                    h,
+                    top_inset,
+                    workspace_root.as_deref(),
+                    folder.as_deref(),
+                    current_path.as_deref(),
+                    &expanded,
+                    self,
+                );
+                view.setFrame(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(SIDEBAR_WIDTH, h),
+                ));
+                if let Some(old) = self.ivars().sidebar_view.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&view);
+                *self.ivars().sidebar_view.borrow_mut() = Some(view);
+                *self.ivars().sidebar_rows.borrow_mut() = rows;
+                self.ivars().sidebar_sig.set(sig);
+                self.set_sidebar_scroll(scroll_y);
+            } else {
+                self.resize_sidebar(h);
+            }
+        } else if let Some(old) = self.ivars().sidebar_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().sidebar_sig.set(0);
+            self.ivars().sidebar_rows.borrow_mut().clear();
+        }
+
+        // ---- 右侧 EXIF 面板 ----
+        if panel_visible && let Some(info) = info.as_ref() {
+            let mut hasher = DefaultHasher::new();
+            info.path.hash(&mut hasher);
+            detail_gen.hash(&mut hasher);
+            lang.hash(&mut hasher);
+            current_color_tag.hash(&mut hasher);
+            info.finder_tags.hash(&mut hasher);
+            info_visible.hash(&mut hasher);
+            prefs.tags_panel_visible.hash(&mut hasher);
+            h.to_bits().hash(&mut hasher);
+            top_inset.to_bits().hash(&mut hasher);
+            let sig = hasher.finish();
+            if sig != self.ivars().info_sig.get() || self.ivars().info_view.borrow().is_none() {
+                let panel = build_info_panel(
+                    info,
+                    &prefs,
+                    h,
+                    top_inset,
+                    info_visible,
+                    prefs.tags_panel_visible,
+                    self,
+                );
+                panel.setFrameOrigin(NSPoint::new(w - INFO_PANEL_WIDTH, 0.0));
+                if let Some(old) = self.ivars().info_view.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&panel);
+                *self.ivars().info_view.borrow_mut() = Some(panel);
+                self.ivars().info_sig.set(sig);
+            } else if let Some(panel) = self.ivars().info_view.borrow().as_ref() {
+                panel.setFrameOrigin(NSPoint::new(w - INFO_PANEL_WIDTH, 0.0));
+            }
+        } else if let Some(old) = self.ivars().info_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().info_sig.set(0);
+        }
+
+        // ---- 底部缩略图栏 ----
+        if bar_visible {
+            let mut hasher = DefaultHasher::new();
+            folder.hash(&mut hasher);
+            paths.len().hash(&mut hasher);
+            prefs.thumbnail_size.to_bits().hash(&mut hasher);
+            canvas_w.to_bits().hash(&mut hasher);
+            let sig = hasher.finish();
+            if sig != self.ivars().bar_sig.get() || self.ivars().bar_view.borrow().is_none() {
+                let bar = {
+                    let cache = self.ivars().thumb_cache.borrow();
+                    build_bar(&paths, index, prefs.thumbnail_size, self, &cache, canvas_w)
+                };
+                bar.setFrame(NSRect::new(
+                    NSPoint::new(left, 0.0),
+                    NSSize::new(canvas_w, bar_h),
+                ));
+                if let Some(old) = self.ivars().bar_view.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&bar);
+                *self.ivars().bar_view.borrow_mut() = Some(bar.clone());
+                self.ivars().bar_sig.set(sig);
+                self.attach_media_scroll(bar);
+            } else if let Some(bar) = self.ivars().bar_view.borrow().as_ref() {
+                bar.setFrame(NSRect::new(
+                    NSPoint::new(left, 0.0),
+                    NSSize::new(canvas_w, bar_h),
+                ));
+            }
+        } else if let Some(old) = self.ivars().bar_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().bar_sig.set(0);
+            self.detach_media_scroll();
+        }
+
+        // ---- 顶部工具栏（横跨整窗，左中右分布）----
+        {
+            let state = ToolbarState {
+                sidebar: sidebar_visible,
+                info: info_visible,
+                tags: prefs.tags_panel_visible,
+                thumbnails: prefs.show_bottom_thumbnails,
+                playing: slideshow_active,
+            };
+            let mut hasher = DefaultHasher::new();
+            toolbar_visible.hash(&mut hasher);
+            w.to_bits().hash(&mut hasher);
+            lang.hash(&mut hasher);
+            state.sidebar.hash(&mut hasher);
+            state.info.hash(&mut hasher);
+            state.tags.hash(&mut hasher);
+            state.thumbnails.hash(&mut hasher);
+            state.playing.hash(&mut hasher);
+            let sig = hasher.finish();
+            if toolbar_visible {
+                let frame = NSRect::new(
+                    NSPoint::new(0.0, h - TOOLBAR_MARGIN - TOOLBAR_HEIGHT),
+                    NSSize::new(w, TOOLBAR_HEIGHT),
+                );
+                if sig != self.ivars().toolbar_sig.get()
+                    || self.ivars().toolbar_view.borrow().is_none()
+                {
+                    let toolbar = build_toolbar(self, w, state);
+                    toolbar.setFrame(frame);
+                    if let Some(old) = self.ivars().toolbar_view.borrow_mut().take() {
+                        unsafe { old.removeFromSuperview() };
+                    }
+                    content.addSubview(&toolbar);
+                    *self.ivars().toolbar_view.borrow_mut() = Some(toolbar);
+                    self.ivars().toolbar_sig.set(sig);
+                } else if let Some(tb) = self.ivars().toolbar_view.borrow().as_ref() {
+                    tb.setFrame(frame);
+                }
+            } else if let Some(old) = self.ivars().toolbar_view.borrow_mut().take() {
+                unsafe { old.removeFromSuperview() };
+                self.ivars().toolbar_sig.set(0);
+            }
+        }
+
+        // ---- 操作提示 ----
+        let hints_enabled =
+            hints_visible && prefs.show_hints && chrome_visible && !empty && !slideshow_active;
+        let mut hasher = DefaultHasher::new();
+        hints_enabled.hash(&mut hasher);
+        lang.hash(&mut hasher);
+        let hints_sig = hasher.finish();
+        if hints_enabled {
+            if hints_sig != self.ivars().hints_sig.get()
+                || self.ivars().hints_view.borrow().is_none()
+            {
+                let hints = build_hints(&prefs);
+                if let Some(old) = self.ivars().hints_view.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&hints);
+                *self.ivars().hints_view.borrow_mut() = Some(hints);
+                self.ivars().hints_sig.set(hints_sig);
+            }
+            if let Some(view) = self.ivars().hints_view.borrow().as_ref() {
+                view.setFrameOrigin(NSPoint::new(left + 12.0, bar_h + 12.0));
+                view.setAlphaValue(hints_alpha);
+                view.setHidden(hints_alpha <= 0.0);
+            }
+        } else if let Some(old) = self.ivars().hints_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().hints_sig.set(0);
+        }
+
+        // ---- 幻灯片底部控制条 ----
+        if slideshow_active {
+            let file_name = current_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut hasher = DefaultHasher::new();
+            lang.hash(&mut hasher);
+            index.hash(&mut hasher);
+            paths.len().hash(&mut hasher);
+            slideshow_paused.hash(&mut hasher);
+            file_name.hash(&mut hasher);
+            w.to_bits().hash(&mut hasher);
+            h.to_bits().hash(&mut hasher);
+            let sig = hasher.finish();
+            if sig != self.ivars().slideshow_hud_sig.get()
+                || self.ivars().slideshow_hud.borrow().is_none()
+            {
+                let (hud, _width) = build_slideshow_hud(
+                    &prefs,
+                    &file_name,
+                    index,
+                    paths.len(),
+                    slideshow_paused,
+                    self,
+                );
+                let frame = hud.frame();
+                hud.setFrameOrigin(NSPoint::new(((w - frame.size.width) / 2.0).max(0.0), 26.0));
+                if let Some(old) = self.ivars().slideshow_hud.borrow_mut().take() {
+                    unsafe { old.removeFromSuperview() };
+                }
+                content.addSubview(&hud);
+                *self.ivars().slideshow_hud.borrow_mut() = Some(hud);
+                self.ivars().slideshow_hud_sig.set(sig);
+            } else if let Some(hud) = self.ivars().slideshow_hud.borrow().as_ref() {
+                let width = hud.frame().size.width;
+                hud.setFrameOrigin(NSPoint::new(((w - width) / 2.0).max(0.0), 26.0));
+            }
+        } else if let Some(old) = self.ivars().slideshow_hud.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+            self.ivars().slideshow_hud_sig.set(0);
+        }
+
+        // ---- 空状态提示 ----
+        if empty {
+            let text = if folder.is_some() {
+                "此文件夹中没有可显示的图片"
+            } else {
+                "从左侧打开图片或文件夹开始浏览"
+            };
+            let existing = self.ivars().empty_view.borrow().clone();
+            let same_text = existing
+                .as_ref()
+                .and_then(|v| v.downcast_ref::<NSTextField>())
+                .is_some_and(|f| f.stringValue().to_string() == text);
+            if !same_text {
+                if let Some(old) = existing {
+                    unsafe { old.removeFromSuperview() };
+                }
+                let mtm = self.mtm();
+                let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+                label.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(15.0)));
+                let color = NSColor::colorWithRed_green_blue_alpha(1.0, 1.0, 1.0, 0.55);
+                label.setTextColor(Some(&color));
+                label.setAlignment(objc2_app_kit::NSTextAlignment::Center);
+                label.setDrawsBackground(false);
+                let lw = (canvas_w - 40.0).clamp(120.0, 420.0);
+                label.setFrame(NSRect::new(
+                    NSPoint::new(
+                        left + (canvas_w - lw) / 2.0,
+                        bar_h + (canvas_h - 24.0) / 2.0,
+                    ),
+                    NSSize::new(lw, 24.0),
+                ));
+                content.addSubview(&label);
+                *self.ivars().empty_view.borrow_mut() = Some(label.into_super().into_super());
+            } else if let Some(label) = self.ivars().empty_view.borrow().as_ref() {
+                let lw = (canvas_w - 40.0).clamp(120.0, 420.0);
+                label.setFrame(NSRect::new(
+                    NSPoint::new(
+                        left + (canvas_w - lw) / 2.0,
+                        bar_h + (canvas_h - 24.0) / 2.0,
+                    ),
+                    NSSize::new(lw, 24.0),
+                ));
+            }
+        } else if let Some(old) = self.ivars().empty_view.borrow_mut().take() {
+            unsafe { old.removeFromSuperview() };
+        }
+
+        // 层级修正：侧栏 / 信息面板 / 缩略图栏在重建时会重新 addSubview 到最顶层，
+        // 会把横跨整窗的工具栏两侧图标盖住；每次刷新后统一把浮层提到最上层。
+        if let Some(tb) = self.ivars().toolbar_view.borrow().as_ref() {
+            content.addSubview_positioned_relativeTo(tb, NSWindowOrderingMode::Above, None);
+        }
+        if let Some(hints) = self.ivars().hints_view.borrow().as_ref() {
+            content.addSubview_positioned_relativeTo(hints, NSWindowOrderingMode::Above, None);
+        }
+        if let Some(hud) = self.ivars().slideshow_hud.borrow().as_ref() {
+            content.addSubview_positioned_relativeTo(hud, NSWindowOrderingMode::Above, None);
+        }
+
+        self.update_selection();
+        self.schedule_visible_media_thumbs();
+    }
+
+    fn create_pin_window(&self, image: CFRetained<CGImage>, mtm: MainThreadMarker) {
+        let prefs = self.ivars().runtime.borrow().prefs.clone();
+        let (iw, ih) = imageio::image_size(&image);
+        let iw = iw.max(1) as f64;
+        let ih = ih.max(1) as f64;
+        // 按最长边适配到合适预览尺寸（最多 100% 原始像素），完整展示整张图片。
+        let fit = (PIN_MAX_WIDTH / iw).min(PIN_MAX_HEIGHT / ih).min(1.0);
+        let base_w = (iw * fit).clamp(PIN_MIN_SIDE, PIN_MAX_WIDTH);
+        let base_h = (ih * fit).clamp(PIN_MIN_SIDE, PIN_MAX_HEIGHT);
+
+        // 显示在当前看图窗口所在的屏幕中央（多屏时跟随窗口），多张贴图逐个错开。
+        let visible = {
+            let rt = self.ivars().runtime.borrow();
+            rt.window
+                .as_ref()
+                .and_then(|w| w.screen())
+                .map(|s| s.visibleFrame())
+                .or_else(|| NSScreen::mainScreen(mtm).map(|s| s.visibleFrame()))
+                .unwrap_or(NSRect::new(
+                    NSPoint::new(0.0, 0.0),
+                    NSSize::new(1440.0, 900.0),
+                ))
+        };
+        let (x, y) = {
+            let count = self.ivars().runtime.borrow().pins.len();
+            let offset = ((count % 8) as f64) * 24.0;
+            let min_x = visible.origin.x;
+            let min_y = visible.origin.y;
+            let max_x = (visible.origin.x + visible.size.width - base_w).max(min_x);
+            let max_y = (visible.origin.y + visible.size.height - base_h).max(min_y);
+            let cx = min_x + (visible.size.width - base_w) / 2.0 + offset;
+            let cy = min_y + (visible.size.height - base_h) / 2.0 - offset;
+            (cx.clamp(min_x, max_x), cy.clamp(min_y, max_y))
+        };
+
+        let panel = PicasaPinPanel::new(
+            mtm,
+            NSRect::new(NSPoint::new(x, y), NSSize::new(base_w, base_h)),
+            NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel,
+        );
+        panel.setFloatingPanel(true);
+        panel.setHidesOnDeactivate(false);
+        panel.setBecomesKeyOnlyIfNeeded(false);
+        panel.setLevel(NSFloatingWindowLevel);
+        panel.setHasShadow(prefs.pin_shadow);
+        panel.setOpaque(false);
+        panel.setAlphaValue(prefs.pin_opacity);
+        unsafe { panel.setReleasedWhenClosed(false) };
+        let view = unsafe {
+            PicasaPinView::initWithFrame(
+                PicasaPinView::alloc(mtm),
+                NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(base_w, base_h)),
+                image,
+                (base_w, base_h),
+                self.ivars().runtime.clone(),
+            )
+        };
+        // 关闭按钮：macOS 交通灯风格红色圆形关闭按钮，仅鼠标进入图片区域时显示。
+        let close = PinCloseButton::new(NSRect::new(
+            NSPoint::new(8.0, base_h - 8.0 - PIN_CLOSE_SIZE),
+            NSSize::new(PIN_CLOSE_SIZE, PIN_CLOSE_SIZE),
+        ));
+        close.setBordered(false);
+        close.setRefusesFirstResponder(true);
+        close.setTitle(&NSString::from_str(""));
+        if let Some(symbol) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str("xmark"),
+            None,
+        ) {
+            close.setImage(Some(&symbol));
+            close.setImagePosition(NSCellImagePosition::ImageOnly);
+            let cfg = unsafe {
+                NSImageSymbolConfiguration::configurationWithPointSize_weight(
+                    9.0,
+                    NSFontWeightSemibold,
+                )
+            };
+            close.setSymbolConfiguration(Some(&cfg));
+        }
+        // macOS 关闭按钮：红底 + 深色 × 字符，带细描边；非激活时同样可见。
+        let glyph = NSColor::colorWithRed_green_blue_alpha(0.30, 0.02, 0.02, 0.88);
+        close.setContentTintColor(Some(&glyph));
+        let tip = match prefs.language {
+            Language::SimplifiedChinese => "关闭（Esc）",
+            Language::TraditionalChinese => "關閉（Esc）",
+            Language::English => "Close (Esc)",
+        };
+        close.setToolTip(Some(&NSString::from_str(tip)));
+        close.setWantsLayer(true);
+        if let Some(layer) = close.layer() {
+            let bg = NSColor::colorWithRed_green_blue_alpha(1.0, 0.373, 0.341, 0.96);
+            layer.setBackgroundColor(Some(&bg.CGColor()));
+            layer.setCornerRadius(PIN_CLOSE_SIZE / 2.0);
+            layer.setMasksToBounds(true);
+            layer.setBorderWidth(0.6);
+            let border = NSColor::colorWithRed_green_blue_alpha(0.36, 0.03, 0.02, 0.38);
+            layer.setBorderColor(Some(&border.CGColor()));
+        }
+        unsafe {
+            close.setTarget(Some(&view));
+            close.setAction(Some(objc2::sel!(closePin:)));
+        }
+        close.setAutoresizingMask(
+            NSAutoresizingMaskOptions::ViewMinYMargin | NSAutoresizingMaskOptions::ViewMaxXMargin,
+        );
+        close.setHidden(true);
+        view.set_close_button(close.clone().into_super());
+        view.addSubview(&close);
+
+        panel.setContentView(Some(&view));
+        panel.orderFront(None);
+        self.ivars()
+            .runtime
+            .borrow_mut()
+            .pins
+            .push(panel.into_super());
+    }
+
+    fn jump_to_index(&self, index: usize) {
+        let (len, reveal) = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let len = rt.collection.entries.len();
+            // 点击缩略图时若顶部工具栏此前被隐藏，自动重新调出。
+            let reveal = rt.prefs.show_toolbar && !rt.chrome_visible;
+            if reveal {
+                rt.chrome_visible = true;
+            }
+            (len, reveal)
+        };
+        if index >= len {
+            return;
+        }
+        let _ = reveal;
+        self.advance_and_decode(|rt| {
+            rt.collection.index = index;
+            rt.edit = Default::default();
+        });
+    }
+
+    fn ui_text(&self, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
+        match self.ivars().runtime.borrow().prefs.language {
+            Language::SimplifiedChinese => zh,
+            Language::TraditionalChinese => tw,
+            Language::English => en,
+        }
+    }
+
+    fn toggle_slideshow(&self) {
+        if self.ivars().runtime.borrow().slideshow_active {
+            self.stop_slideshow(true);
+        } else {
+            self.start_slideshow();
+        }
+    }
+
+    /// 开始幻灯片播放：进入沉浸式全屏演示、隐藏界面浮层、显示底部控制条，
+    /// 并立即预解码下一张以便无缝切换。
+    fn start_slideshow(&self) {
+        let has_image = {
+            let rt = self.ivars().runtime.borrow();
+            !rt.collection.entries.is_empty() && rt.decoded.is_some()
+        };
+        if !has_image {
+            let msg = self.ui_text(
+                "当前没有可播放的图片",
+                "目前沒有可播放的圖片",
+                "No image to play",
+            );
+            self.set_status(msg);
+            return;
+        }
+        let backing = self.current_backing();
+        let (win, enter_fullscreen) = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if rt.slideshow_active {
+                return;
+            }
+            rt.slideshow_active = true;
+            rt.slideshow_paused = false;
+            rt.slideshow_saved_chrome = rt.chrome_visible;
+            rt.slideshow_saved_zoom = Some((rt.zoom_override, rt.free_zoom));
+            rt.chrome_visible = false;
+            rt.crop_active = false;
+            rt.crop_start = None;
+            rt.crop_preview = None;
+            rt.set_zoom_override(ZoomMode::FitWindow, backing);
+            // 进入系统全屏演示（若已在全屏则保持现状，退出时不重复切换）。
+            // 注意：`toggleFullScreen` 会同步回调 `windowDidResize:`，
+            // 必须先在作用域内释放 `runtime` 借用再调用，避免 RefCell 重入 panic。
+            let win = rt.window.clone();
+            let enter_fullscreen = win
+                .as_ref()
+                .is_some_and(|w| !w.styleMask().contains(NSWindowStyleMask::FullScreen));
+            if enter_fullscreen {
+                rt.slideshow_entered_fullscreen = true;
+            }
+            (win, enter_fullscreen)
+        };
+        if let Some(win) = win {
+            win.setBackgroundColor(Some(&NSColor::blackColor()));
+            if enter_fullscreen {
+                win.toggleFullScreen(None);
+            }
+        }
+        let interval = self.ivars().runtime.borrow().prefs.slideshow_interval;
+        self.ivars().slideshow.borrow_mut().start(interval, self);
+        self.reapply_layout();
+        self.refresh_overlays();
+        self.redraw();
+        self.prefetch_slideshow_next();
+    }
+
+    /// 结束幻灯片播放：恢复界面/缩放/全屏状态，并给出明确的结束提示。
+    fn stop_slideshow(&self, show_status: bool) {
+        if !self.ivars().runtime.borrow().slideshow_active {
+            return;
+        }
+        self.ivars().slideshow.borrow_mut().stop();
+        *self.ivars().prefetch.borrow_mut() = None;
+        self.ivars().prefetch_pending.borrow_mut().take();
+        let (win, exit_fullscreen) = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.slideshow_active = false;
+            rt.slideshow_paused = false;
+            rt.chrome_visible = rt.slideshow_saved_chrome;
+            if let Some((zoom_override, free_zoom)) = rt.slideshow_saved_zoom.take() {
+                rt.zoom_override = zoom_override;
+                rt.free_zoom = free_zoom;
+            }
+            let entered = std::mem::take(&mut rt.slideshow_entered_fullscreen);
+            let win = rt.window.clone();
+            let exit_fullscreen = entered
+                && win
+                    .as_ref()
+                    .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen));
+            (win, exit_fullscreen)
+        };
+        if let Some(win) = win {
+            win.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
+            if exit_fullscreen {
+                win.toggleFullScreen(None);
+            }
+        }
+        self.reapply_layout();
+        self.refresh_overlays();
+        self.redraw();
+        if show_status {
+            let msg = self.ui_text("幻灯片播放已结束", "投影片播放已結束", "Slideshow ended");
+            self.set_status(msg);
+        }
+    }
+
+    fn toggle_slideshow_pause(&self) {
+        let paused = {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if !rt.slideshow_active {
+                return;
+            }
+            rt.slideshow_paused = !rt.slideshow_paused;
+            rt.slideshow_paused
+        };
+        if paused {
+            self.ivars().slideshow.borrow_mut().stop();
+        } else {
+            let interval = self.ivars().runtime.borrow().prefs.slideshow_interval;
+            self.ivars().slideshow.borrow_mut().start(interval, self);
+        }
+        self.refresh_overlays();
+    }
+
+    fn slideshow_advance(&self) {
+        let (active, paused, random, loop_enabled, len, index) = {
+            let rt = self.ivars().runtime.borrow();
+            (
+                rt.slideshow_active,
+                rt.slideshow_paused,
+                rt.prefs.slideshow_random,
+                rt.prefs.slideshow_loop,
+                rt.collection.entries.len(),
+                rt.collection.index,
+            )
+        };
+        if !active || paused || len <= 1 {
+            return;
+        }
+        if random {
+            self.slideshow_show_index(random_other_index(len, index));
+            return;
+        }
+        if index + 1 < len {
+            self.slideshow_show_index(index + 1);
+        } else if loop_enabled {
+            self.slideshow_show_index(0);
+        } else {
+            self.stop_slideshow(true);
+        }
+    }
+
+    fn slideshow_step(&self, forward: bool) {
+        let (active, random, loop_enabled, len, index) = {
+            let rt = self.ivars().runtime.borrow();
+            (
+                rt.slideshow_active,
+                rt.prefs.slideshow_random,
+                rt.prefs.slideshow_loop,
+                rt.collection.entries.len(),
+                rt.collection.index,
+            )
+        };
+        if !active || len == 0 {
+            return;
+        }
+        if random {
+            self.slideshow_show_index(random_other_index(len, index));
+            return;
+        }
+        let target = if forward {
+            if index + 1 < len {
+                index + 1
+            } else if loop_enabled {
+                0
+            } else {
+                index
+            }
+        } else if index > 0 {
+            index - 1
+        } else if loop_enabled {
+            len - 1
+        } else {
+            index
+        };
+        if target != index {
+            self.slideshow_show_index(target);
+        }
+    }
+
+    /// 切换幻灯片到指定索引：命中预解码结果时立即显示，否则触发后台解码。
+    fn slideshow_show_index(&self, target: usize) {
+        let content_size = self.viewer_content().map(|v| v.bounds().size);
+        let screen = self.screen_rect();
+        let backing = self.current_backing();
+        let mut installed = false;
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let Some(path) = rt.collection.entries.get(target).map(|e| e.path.clone()) else {
+                return;
+            };
+            rt.collection.index = target;
+            rt.edit = Default::default();
+            rt.crop_active = false;
+            rt.crop_start = None;
+            rt.crop_preview = None;
+            let pf = self.ivars().prefetch.borrow_mut().take();
+            if let Some((ppath, decoded)) = pf
+                && ppath == path
+            {
+                rt.original = Some(decoded.image.clone());
+                rt.decoded = Some(decoded);
+                rt.frame_index = 0;
+                rt.detail_requested = false;
+                rt.edited_since_load = false;
+                rt.detail_generation = rt.detail_generation.wrapping_add(1);
+                rt.reset_for_new_image();
+                rt.last_error = None;
+                if let Some(size) = content_size {
+                    rt.apply_layout(
+                        Rect::new(0.0, 0.0, size.width, size.height),
+                        screen,
+                        backing,
+                    );
+                }
+                installed = true;
+            }
+        }
+        if !installed {
+            self.request_decode();
+        }
+        self.redraw();
+        self.refresh_overlays();
+        self.prefetch_slideshow_next();
+    }
+
+    /// 提前在后台解码幻灯片下一张，翻页时直接使用，避免每次等待解码。
+    fn prefetch_slideshow_next(&self) {
+        let (path, current) = {
+            let rt = self.ivars().runtime.borrow();
+            if !rt.slideshow_active || rt.prefs.slideshow_random {
+                return;
+            }
+            let len = rt.collection.entries.len();
+            let index = rt.collection.index;
+            if len == 0 {
+                return;
+            }
+            let next_idx = if index + 1 < len {
+                index + 1
+            } else if rt.prefs.slideshow_loop {
+                0
+            } else {
+                return;
+            };
+            if next_idx == index {
+                return;
+            }
+            (
+                rt.collection.entries[next_idx].path.clone(),
+                rt.collection.current_path(),
+            )
+        };
+        if current.as_deref() == Some(path.as_path()) {
+            return;
+        }
+        if self
+            .ivars()
+            .prefetch
+            .borrow()
+            .as_ref()
+            .is_some_and(|(p, _)| p == &path)
+        {
+            return;
+        }
+        if self.ivars().prefetch_pending.borrow().as_deref() == Some(path.as_path()) {
+            return;
+        }
+        *self.ivars().prefetch.borrow_mut() = None;
+        *self.ivars().prefetch_pending.borrow_mut() = Some(path.clone());
+        async_tasks::prefetch_image(&self.ivars().tasks, path);
+    }
+
+    /// 设置当前图片的系统标签，并同步更新集合与详情信息。
+    fn set_current_tag(&self, code: u8) {
+        let Some(path) = self.ivars().runtime.borrow().collection.current_path() else {
+            return;
+        };
+        // 点击已选中的标签视为取消标签（与标签菜单的切换体验一致）。
+        let current = self
+            .ivars()
+            .runtime
+            .borrow()
+            .collection
+            .current()
+            .map(|e| e.color_tag)
+            .unwrap_or(ColorTag::None);
+        let requested = ColorTag::from_code(code);
+        let tag = if code == 0 || current == requested {
+            ColorTag::None
+        } else {
+            requested
+        };
+        if let Err(e) = imageio::set_color_tag(&path, tag) {
+            let msg = format!(
+                "{}: {e}",
+                self.ui_text("设置标签失败", "設定標籤失敗", "Failed to set tag")
+            );
+            dialog::show_error(&msg);
+            return;
+        }
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let idx = rt.collection.index;
+            if let Some(entry) = rt.collection.entries.get_mut(idx)
+                && entry.path == path
+            {
+                entry.color_tag = tag;
+            }
+            if let Some(decoded) = rt.decoded.as_mut()
+                && decoded.info.path == path
+            {
+                decoded.info.color_tag = tag;
+            }
+        }
+        self.refresh_overlays();
+    }
+
+    fn current_decoded_tags(&self) -> Option<(PathBuf, Vec<String>)> {
+        let rt = self.ivars().runtime.borrow();
+        let current = rt.collection.current_path();
+        rt.decoded.as_ref().and_then(|d| {
+            if current.as_deref() == Some(d.info.path.as_path()) {
+                Some((d.info.path.clone(), d.info.finder_tags.clone()))
+            } else {
+                None
+            }
+        })
+    }
+
+    fn apply_custom_tags(&self, path: &Path, tags: Vec<String>) {
+        if let Err(e) = imageio::set_custom_tags(path, &tags) {
+            let msg = format!(
+                "{}: {e}",
+                self.ui_text("设置标签失败", "設定標籤失敗", "Failed to set tags")
+            );
+            dialog::show_error(&msg);
+            return;
+        }
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if let Some(decoded) = rt.decoded.as_mut()
+                && decoded.info.path == path
+            {
+                decoded.info.finder_tags = tags;
+            }
+        }
+        self.refresh_overlays();
+    }
+
+    fn remove_custom_tag(&self, name: &str) {
+        let Some((path, tags)) = self.current_decoded_tags() else {
+            return;
+        };
+        let remaining: Vec<String> = tags.into_iter().filter(|t| t != name).collect();
+        self.apply_custom_tags(&path, remaining);
+    }
+
+    fn edit_custom_tags(&self) {
+        let Some((path, existing)) = self.current_decoded_tags() else {
+            return;
+        };
+        let Some(input) = dialog::prompt_text(
+            self.ui_text("编辑标签", "編輯標籤", "Edit Tags"),
+            self.ui_text(
+                "多个标签用逗号分隔；标准标签请在上方列表选择。",
+                "多個標籤以逗號分隔；標準標籤請在上方列表選擇。",
+                "Separate tags with commas. Use the list above for standard tags.",
+            ),
+            &existing.join(", "),
+            self.ui_text("好", "好", "OK"),
+            self.ui_text("取消", "取消", "Cancel"),
+        ) else {
+            return;
+        };
+        let mut tags: Vec<String> = Vec::new();
+        for part in input.split([',', '，', ';', '；', '\n']) {
+            let name = part.trim();
+            if !name.is_empty() && !tags.iter().any(|t| t == name) {
+                tags.push(name.to_string());
+            }
+        }
+        self.apply_custom_tags(&path, tags);
+    }
+
+    /// 交付 OCR 结果：成功时在鼠标附近弹出自适应结果窗口，失败/无文字时弹出近光标提示气泡。
+    fn deliver_ocr(&self, text: String) {
+        let lang = self.ivars().runtime.borrow().prefs.language;
+        let tr = |zh: &'static str, tw: &'static str, en: &'static str| match lang {
+            Language::SimplifiedChinese => zh,
+            Language::TraditionalChinese => tw,
+            Language::English => en,
+        };
+        if text.is_empty() {
+            let msg = tr("未识别到文字", "未辨識到文字", "No text found");
+            self.set_status(msg);
+            self.show_ocr_toast(msg);
+            return;
+        }
+        match clipboard::copy_text(&text) {
+            Ok(()) => {
+                let count = text.chars().count();
+                let msg = match lang {
+                    Language::SimplifiedChinese => {
+                        format!("已识别 {count} 字并复制到剪贴板")
+                    }
+                    Language::TraditionalChinese => {
+                        format!("已辨識 {count} 字並複製到剪貼簿")
+                    }
+                    Language::English => {
+                        format!("Recognized {count} characters and copied")
+                    }
+                };
+                self.set_status(&msg);
+            }
+            Err(e) => {
+                let msg = format!("{}: {e}", tr("复制文字失败", "複製文字失敗", "Copy failed"));
+                self.set_status(&msg);
+                self.show_ocr_toast(&msg);
+            }
+        }
+        let win = build_ocr_window(&text, lang);
+        self.ivars().auxiliary_windows.borrow_mut().push(win);
+    }
+
+    fn show_ocr_toast(&self, text: &str) {
+        let lang = self.ivars().runtime.borrow().prefs.language;
+        if let Some(old) = self.ivars().ocr_toast.borrow_mut().take() {
+            old.orderOut(None);
+        }
+        if let Some(timer) = self.ivars().ocr_toast_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        let panel = build_ocr_toast(text, lang);
+        *self.ivars().ocr_toast.borrow_mut() = Some(panel.into_super());
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                1.9,
+                self,
+                objc2::sel!(dismissOcrToast:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().ocr_toast_timer.borrow_mut() = Some(timer);
+    }
+
+    fn handle_command(&self, cmd: Command) {
+        let mtm = self.mtm();
+        match cmd {
+            Command::About => {
+                let prefs = self.ivars().runtime.borrow().prefs.clone();
+                let win = build_about_window(&prefs, self);
+                self.ivars().auxiliary_windows.borrow_mut().push(win);
+            }
+            Command::Settings => {
+                let win = build_settings_window(&self.ivars().runtime.borrow().prefs, self);
+                self.ivars().auxiliary_windows.borrow_mut().push(win);
+            }
+            Command::HideApp => NSApplication::sharedApplication(mtm).hide(None),
+            Command::Quit => NSApplication::sharedApplication(mtm).terminate(None),
+            Command::OpenFile => {
+                if let Some(p) = dialog::open_image_panel() {
+                    self.open_path(&p, false, mtm);
+                }
+            }
+            Command::OpenFolder => {
+                if let Some(p) = dialog::open_folder_panel() {
+                    self.open_path(&p, false, mtm);
+                }
+            }
+            Command::OpenPin => {
+                // 钉住当前正在查看的图片（置顶显示），而不是再弹出打开文件对话框。
+                let image = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.display.clone());
+                if let Some(image) = image {
+                    self.create_pin_window(image, mtm);
+                } else {
+                    let lang = self.ivars().runtime.borrow().prefs.language;
+                    self.set_status(match lang {
+                        Language::SimplifiedChinese => "当前没有可置顶的图片",
+                        Language::TraditionalChinese => "目前沒有可置頂的圖片",
+                        Language::English => "No image to pin right now",
+                    });
+                }
+            }
+            Command::PasteAsPin => match clipboard::read_pasteboard() {
+                clipboard::PasteboardContent::Image(img) => self.create_pin_window(img, mtm),
+                clipboard::PasteboardContent::Text(text) => {
+                    let p = self.ivars().runtime.borrow().prefs.clone();
+                    match imageio::render_text_to_image(
+                        &text,
+                        &p.pin_text_font,
+                        p.pin_text_font_size,
+                        p.pin_text_margin,
+                        p.pin_text_max_width,
+                    ) {
+                        Ok(img) => self.create_pin_window(img, mtm),
+                        Err(e) => dialog::show_error(&e.to_string()),
+                    }
+                }
+                clipboard::PasteboardContent::Files(files) => {
+                    if let Some(first) = files.first() {
+                        self.open_path(first, true, mtm);
+                    }
+                }
+                clipboard::PasteboardContent::Empty => dialog::show_error("剪贴板中没有可用内容"),
+            },
+            Command::CloseWindow => {
+                let app = NSApplication::sharedApplication(mtm);
+                if let Some(win) = app.keyWindow() {
+                    win.close();
+                }
+            }
+            Command::CloseAllWindows => {
+                if let Some(win) = self.ivars().runtime.borrow().window.clone() {
+                    win.close();
+                }
+                for pin in self.ivars().runtime.borrow().pins.clone() {
+                    pin.close();
+                }
+                for win in self.ivars().auxiliary_windows.borrow().iter() {
+                    win.close();
+                }
+            }
+            Command::Export | Command::ExportStripExif => {
+                let current = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.image.clone());
+                let source = self.ivars().runtime.borrow().collection.current_path();
+                let default_name = source
+                    .as_ref()
+                    .and_then(|p| p.file_stem())
+                    .map(|s| format!("{}-export.png", s.to_string_lossy()))
+                    .unwrap_or_else(|| "Picasa-export.png".into());
+                if let (Some(img), Some(dest)) =
+                    (current, dialog::save_export_panel(&default_name, "png"))
+                {
+                    let ext = dest
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .unwrap_or("png")
+                        .to_ascii_lowercase();
+                    let format = match ext.as_str() {
+                        "jpg" | "jpeg" => ExportFormat::Jpg,
+                        _ => ExportFormat::Png,
+                    };
+                    let opts = ExportOptions {
+                        format,
+                        strip_metadata: cmd == Command::ExportStripExif,
+                        ..Default::default()
+                    };
+                    if let Err(e) = imageio::export_image(&img, &dest, &opts, source.as_deref()) {
+                        dialog::show_error(&format!("导出失败：{e}"));
+                    }
+                }
+            }
+            Command::Delete | Command::DeleteSilent => {
+                let name = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .collection
+                    .current()
+                    .and_then(|e| e.path.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if !dialog::confirm_delete(&name, cmd == Command::DeleteSilent) {
+                    return;
+                }
+                let result = self.ivars().runtime.borrow_mut().delete_current();
+                if let Err(e) = result {
+                    dialog::show_error(&format!("删除失败：{e}"));
+                }
+                self.redraw();
+                self.refresh_overlays();
+            }
+            Command::RevealInFinder => {
+                if let Some(path) = self.ivars().runtime.borrow().collection.current_path() {
+                    fs::reveal_in_finder(&path);
+                }
+            }
+            Command::OpenWithExternal => {
+                if let Some(path) = self.ivars().runtime.borrow().collection.current_path() {
+                    fs::open_in_default_app(&path);
+                }
+            }
+            Command::ZoomIn => {
+                let anchor = self.anchor_center();
+                self.ivars().runtime.borrow_mut().zoom_by(1.25, anchor);
+                self.redraw();
+            }
+            Command::ZoomOut => {
+                let anchor = self.anchor_center();
+                self.ivars().runtime.borrow_mut().zoom_by(0.8, anchor);
+                self.redraw();
+            }
+            Command::ActualSize => {
+                let backing = self.current_backing();
+                self.ivars()
+                    .runtime
+                    .borrow_mut()
+                    .set_zoom_override(ZoomMode::ActualSize, backing);
+                self.redraw();
+            }
+            Command::FitWindow => {
+                let backing = self.current_backing();
+                self.ivars()
+                    .runtime
+                    .borrow_mut()
+                    .set_zoom_override(ZoomMode::FitWindow, backing);
+                self.redraw();
+            }
+            Command::Fullscreen => {
+                if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
+                    win.toggleFullScreen(None);
+                }
+            }
+            Command::HideUi => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.chrome_visible = !rt.chrome_visible;
+                drop(rt);
+                self.refresh_overlays();
+            }
+            Command::ToggleThumbnails => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.show_bottom_thumbnails = !rt.prefs.show_bottom_thumbnails;
+                rt.save_prefs();
+                drop(rt);
+                self.reapply_layout();
+                self.refresh_overlays();
+                self.redraw();
+            }
+            Command::ToggleSidebar => {
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    rt.prefs.sidebar_visible = !rt.prefs.sidebar_visible;
+                    if rt.prefs.sidebar_visible && rt.workspace_root.is_none() {
+                        rt.workspace_root = rt.collection.folder.clone().or_else(default_tree_root);
+                    }
+                    if let Some(root) = rt.workspace_root.clone() {
+                        self.ivars().expanded_folders.borrow_mut().insert(root);
+                    }
+                    rt.save_prefs();
+                }
+                self.reapply_layout();
+                self.refresh_overlays();
+                self.redraw();
+            }
+            Command::ToggleHints => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.hints_visible = !rt.hints_visible;
+                rt.prefs.show_hints = rt.hints_visible;
+                rt.hints_alpha = 0.0;
+                rt.save_prefs();
+                let enabled = rt.hints_visible;
+                drop(rt);
+                self.refresh_overlays();
+                if enabled {
+                    self.show_hints();
+                }
+            }
+            Command::ToggleTagsView => {
+                // 「标签」与「图片信息」是右侧边栏的两个独立区块：
+                // 仅切换标签子栏自身，不再连带点亮图片信息；右侧边栏在任一开启时显示。
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    rt.prefs.tags_panel_visible = !rt.prefs.tags_panel_visible;
+                    rt.save_prefs();
+                }
+                self.reapply_layout();
+                self.refresh_overlays();
+                self.redraw();
+            }
+            Command::ShowInfo => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.info_visible = !rt.prefs.info_visible;
+                rt.save_prefs();
+                drop(rt);
+                self.reapply_layout();
+                self.refresh_overlays();
+                self.redraw();
+            }
+            Command::RotateLeft
+            | Command::RotateRight
+            | Command::FlipHorizontal
+            | Command::FlipVertical => {
+                let backing = self.current_backing();
+                // 旋转：同步写入文件原生方向（JPEG/PNG 的 EXIF Orientation、
+                // HEIC/HEIF 的 irot），不重新编码像素，下次打开及其他应用都能保持旋转结果。
+                let mut written_orientation: Option<u8> = None;
+                let mut write_error: Option<String> = None;
+                let is_rotate = matches!(cmd, Command::RotateLeft | Command::RotateRight);
+                let rotate_path = if is_rotate {
+                    self.ivars().runtime.borrow().collection.current_path()
+                } else {
+                    None
+                };
+                if let Some(path) = rotate_path.as_ref() {
+                    let q_old = self
+                        .ivars()
+                        .runtime
+                        .borrow()
+                        .edit
+                        .rotation_quarters
+                        .rem_euclid(4) as i32;
+                    let delta_ccw: i32 = if cmd == Command::RotateLeft { 1 } else { -1 };
+                    let q_total = (q_old + delta_ccw).rem_euclid(4);
+                    let file_orientation = imageio::read_metadata(path)
+                        .map(|info| info.orientation)
+                        .unwrap_or(1);
+                    let target = imageio::rotate_orientation(file_orientation, q_total);
+                    match imageio::write_orientation(path, target) {
+                        Ok(()) => written_orientation = Some(target),
+                        Err(PicasaError::UnsupportedFormat(_)) => {
+                            // 不支持的原生方向字段：保持仅内存旋转。
+                        }
+                        Err(e) => {
+                            write_error = Some(format!("写入旋转信息失败：{e}"));
+                        }
+                    }
+                }
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    match cmd {
+                        Command::RotateLeft => rt.edit.rotate_left(),
+                        Command::RotateRight => rt.edit.rotate_right(),
+                        Command::FlipHorizontal => {
+                            rt.edit.flip_horizontal = !rt.edit.flip_horizontal
+                        }
+                        Command::FlipVertical => rt.edit.flip_vertical = !rt.edit.flip_vertical,
+                        _ => unreachable!(),
+                    }
+                    if let Some(target_ori) = written_orientation {
+                        // 文件已记录新方向：把纯旋转折进原图、清零旋转计数，
+                        // 保留翻转/裁剪等其余编辑状态；随后文件重载不会二次旋转。
+                        if let Some(original) = rt.original.clone() {
+                            let q_total = rt.edit.rotation_quarters.rem_euclid(4);
+                            if q_total != 0 {
+                                let rot = EditState {
+                                    rotation_quarters: q_total,
+                                    ..Default::default()
+                                };
+                                match imageio::apply_edit(&original, &rot) {
+                                    Ok(new_original) => {
+                                        rt.original = Some(new_original);
+                                    }
+                                    Err(e) => {
+                                        write_error = Some(format!("旋转失败：{e}"));
+                                    }
+                                }
+                            }
+                            if let Some(decoded) = rt.decoded.as_mut() {
+                                decoded.info.orientation = target_ori;
+                            }
+                        }
+                        // 即使原图尚未加载完成，方向已写入文件；清零计数避免解码完成后二次旋转。
+                        rt.edit.rotation_quarters = 0;
+                    }
+                    if let Err(e) = rt.apply_edit_to_decoded() {
+                        dialog::show_error(&format!("编辑失败：{e}"));
+                    }
+                    rt.set_zoom_override(ZoomMode::FitWindow, backing);
+                }
+                if let Some(msg) = write_error {
+                    dialog::show_error(&msg);
+                }
+                if written_orientation.is_some()
+                    && let Some(path) = rotate_path
+                {
+                    // 旋转后缩略图缓存可能仍是旧方向，清理当前图片的缓存并重新生成可见缩略图。
+                    self.ivars()
+                        .thumb_cache
+                        .borrow_mut()
+                        .retain(|(p, _), _| p != &path);
+                    self.ivars()
+                        .pending_thumbs
+                        .borrow_mut()
+                        .retain(|(p, _)| p != &path);
+                    self.schedule_visible_media_thumbs();
+                }
+                self.redraw();
+                self.refresh_overlays();
+            }
+            Command::Crop => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.crop_active = true;
+                rt.crop_start = None;
+                rt.crop_preview = None;
+                rt.chrome_visible = false;
+                drop(rt);
+                self.refresh_overlays();
+                self.set_status("在图片上拖拽选择裁剪区域，松手完成裁剪");
+            }
+            Command::CropOverwrite => {
+                let current = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.image.clone());
+                let source = self.ivars().runtime.borrow().collection.current_path();
+                if let (Some(img), Some(dest)) = (current, source) {
+                    let opts = ExportOptions {
+                        format: ExportFormat::Original,
+                        overwrite: true,
+                        ..Default::default()
+                    };
+                    if let Err(e) = imageio::export_image(&img, &dest, &opts, Some(&dest)) {
+                        dialog::show_error(&format!("覆盖保存失败：{e}"));
+                    }
+                }
+            }
+            Command::CopyImage => {
+                if let Some(img) = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.image.clone())
+                    && let Err(e) = clipboard::copy_image(&img)
+                {
+                    dialog::show_error(&format!("拷贝图像失败：{e}"));
+                }
+            }
+            Command::CopySubject => {
+                let img = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.image.clone());
+                if let Some(img) = img {
+                    self.set_status("正在拷贝对象…");
+                    self.start_subject_shimmer();
+                    let send = async_tasks::SendImage(img);
+                    async_tasks::spawn_batch(&self.ivars().tasks, move || {
+                        vec![
+                            vision::lift_subject(&send.0)
+                                .map(|cg| Payload::Subject(async_tasks::SendImage(cg)))
+                                .map_err(|e| e.to_string()),
+                        ]
+                    });
+                } else {
+                    self.set_status("当前没有图片");
+                }
+            }
+            Command::LiveTextCopy => {
+                let img = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .decoded
+                    .as_ref()
+                    .map(|d| d.image.clone());
+                if let Some(img) = img {
+                    self.set_status("正在识别文字…");
+                    let send = async_tasks::SendImage(img);
+                    async_tasks::spawn_batch(&self.ivars().tasks, move || {
+                        vec![
+                            vision::recognized_text_plain(&send.0)
+                                .map(Payload::OcrText)
+                                .map_err(|e| e.to_string()),
+                        ]
+                    });
+                } else {
+                    self.set_status("当前没有图片");
+                }
+            }
+            Command::Slideshow => self.toggle_slideshow(),
+            Command::SlideshowPause => self.toggle_slideshow_pause(),
+            Command::SlideshowPrev => self.slideshow_step(false),
+            Command::SlideshowNext => self.slideshow_step(true),
+            Command::SlideshowStop => self.stop_slideshow(true),
+            Command::RandomPage => self.advance_and_decode(|rt| {
+                rt.collection.random_page();
+            }),
+            Command::Next => self.advance_and_decode(|rt| {
+                rt.collection.next();
+            }),
+            Command::Previous => self.advance_and_decode(|rt| {
+                rt.collection.previous();
+            }),
+            Command::First => self.advance_and_decode(|rt| {
+                rt.collection.first();
+            }),
+            Command::Last => self.advance_and_decode(|rt| {
+                rt.collection.last();
+            }),
+            Command::SortByName | Command::SortByDate | Command::SortBySize => {
+                let key = match cmd {
+                    Command::SortByName => SortKey::Name,
+                    Command::SortByDate => SortKey::Taken,
+                    _ => SortKey::Size,
+                };
+                self.ivars().runtime.borrow_mut().set_sort(key, true);
+                self.refresh_overlays();
+            }
+            Command::TagRed
+            | Command::TagOrange
+            | Command::TagYellow
+            | Command::TagGreen
+            | Command::TagBlue
+            | Command::TagPurple
+            | Command::TagGray => {
+                let code = (cmd as isize - Command::TagRed as isize + 1) as u8;
+                self.set_current_tag(code);
+            }
+            Command::ClearTags => {
+                let paths: Vec<PathBuf> = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .collection
+                    .entries
+                    .iter()
+                    .map(|e| e.path.clone())
+                    .collect();
+                if let Err(e) = imageio::clear_all_color_tags(&paths) {
+                    dialog::show_error(&format!("清除标签失败：{e}"));
+                }
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    for entry in rt.collection.entries.iter_mut() {
+                        entry.color_tag = ColorTag::None;
+                    }
+                    if let Some(decoded) = rt.decoded.as_mut() {
+                        decoded.info.color_tag = ColorTag::None;
+                    }
+                }
+                self.refresh_overlays();
+            }
+            Command::FilterUntagged => {
+                let mut f = self.ivars().runtime.borrow().filter_from_prefs();
+                f.untagged_only = !f.untagged_only;
+                self.ivars().runtime.borrow_mut().set_filter(f);
+                self.redraw();
+                self.refresh_overlays();
+            }
+            Command::ClearRecent => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.recent_files.clear();
+                rt.prefs.recent_folders.clear();
+                rt.save_prefs();
+            }
+            Command::ShowShortcuts => {
+                let win = build_shortcuts_window(&self.ivars().runtime.borrow().prefs, self);
+                self.ivars().auxiliary_windows.borrow_mut().push(win);
+            }
+            Command::GrantFullDisk => security::open_full_disk_access_settings(),
+            Command::AddAuthorizedFolder => match security::choose_authorized_folders() {
+                Ok(bookmarks) if !bookmarks.is_empty() => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    rt.prefs.authorized_folders.extend(bookmarks);
+                    rt.prefs.full_disk_access = security::has_full_disk_access();
+                    rt.save_prefs();
+                }
+                Ok(_) => {}
+                Err(e) => dialog::show_error(&format!("授权失败：{e}")),
+            },
+            Command::SetDefaultApp => {
+                if let Err(e) = security::set_as_default_viewer() {
+                    dialog::show_error(&format!("设为默认应用失败：{e}"));
+                }
+            }
+            Command::PermissionsOk => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.show_launch_guide = false;
+                rt.prefs.full_disk_access = security::has_full_disk_access();
+                rt.save_prefs();
+            }
+            Command::ZoomModeCycle => {
+                let screen = self.screen_rect();
+                let backing = self.current_backing();
+                let wr = self.content_rect();
+                let mut rt = self.ivars().runtime.borrow_mut();
+                let next = (rt.prefs.zoom_mode.index() + 1) % ZoomMode::ALL.len();
+                rt.prefs.zoom_mode = ZoomMode::ALL[next];
+                rt.zoom_override = None;
+                rt.free_zoom = None;
+                rt.apply_layout(wr, screen, backing);
+                rt.save_prefs();
+                drop(rt);
+                self.redraw();
+            }
+            Command::WheelActionCycle => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.wheel_base = match rt.prefs.wheel_base {
+                    WheelBase::Zoom => WheelBase::Page,
+                    WheelBase::Page => WheelBase::Pan,
+                    WheelBase::Pan => WheelBase::Zoom,
+                };
+                rt.save_prefs();
+            }
+            Command::LanguageCycle => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.language = match rt.prefs.language {
+                    Language::SimplifiedChinese => Language::TraditionalChinese,
+                    Language::TraditionalChinese => Language::English,
+                    Language::English => Language::SimplifiedChinese,
+                };
+                rt.save_prefs();
+                drop(rt);
+                self.refresh_overlays();
+            }
+            Command::HdrModeCycle => {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.prefs.hdr_mode = match rt.prefs.hdr_mode {
+                    HdrMode::Auto => HdrMode::Always,
+                    HdrMode::Always => HdrMode::Never,
+                    HdrMode::Never => HdrMode::Auto,
+                };
+                rt.save_prefs();
+            }
+            Command::ResetConfig => {
+                match Preferences::reset(&self.ivars().runtime.borrow().config_path.clone()) {
+                    Ok(prefs) => {
+                        let mut rt = self.ivars().runtime.borrow_mut();
+                        rt.prefs = prefs;
+                        drop(rt);
+                        self.reapply_layout();
+                        self.refresh_overlays();
+                        self.redraw();
+                    }
+                    Err(e) => dialog::show_error(&format!("重置配置失败：{e}")),
+                }
+            }
+            Command::SlideshowTick => self.slideshow_tick(objc2::sel!(slideshowTick:), self),
+            Command::FsChangedTick => self.fs_changed_tick(objc2::sel!(fsChangedTick:), self),
+        }
+    }
+
+    fn anchor_center(&self) -> (f64, f64) {
+        let rt = self.ivars().runtime.borrow();
+        (rt.layout.window.width / 2.0, rt.layout.window.height / 2.0)
+    }
+
+    fn handle_setting(&self, control: SettingControl, sender: &AnyObject) {
+        let screen = self.screen_rect();
+        let backing = self.current_backing();
+        let content_rect = self.content_rect();
+        let popup_idx = || {
+            sender
+                .downcast_ref::<NSPopUpButton>()
+                .map(|p| p.indexOfSelectedItem() as usize)
+        };
+        let checkbox = || {
+            sender
+                .downcast_ref::<NSButton>()
+                .map(|b| b.state() == NSControlStateValueOn)
+        };
+        let slider = || sender.downcast_ref::<NSSlider>().map(|s| s.doubleValue());
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            match control {
+                SettingControl::Language => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.language = [
+                            Language::SimplifiedChinese,
+                            Language::TraditionalChinese,
+                            Language::English,
+                        ][i.min(2)];
+                    }
+                }
+                SettingControl::Theme => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.theme = [Theme::Dark, Theme::Light, Theme::Glass][i.min(2)];
+                    }
+                }
+                SettingControl::OpenMode => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.open_mode = if i == 0 {
+                            OpenMode::Viewer
+                        } else {
+                            OpenMode::Pin
+                        };
+                    }
+                }
+                SettingControl::ZoomMode => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.zoom_mode = ZoomMode::ALL[i.min(ZoomMode::ALL.len() - 1)];
+                    }
+                }
+                SettingControl::WheelBase => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.wheel_base =
+                            [WheelBase::Zoom, WheelBase::Page, WheelBase::Pan][i.min(2)];
+                    }
+                }
+                SettingControl::DragAction => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.drag_action = if i == 0 {
+                            DragAction::MoveWindow
+                        } else {
+                            DragAction::CopyImage
+                        };
+                    }
+                }
+                SettingControl::DoubleClick => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.double_click_action = [
+                            DoubleClickAction::ZoomToggle,
+                            DoubleClickAction::Fullscreen,
+                            DoubleClickAction::Close,
+                            DoubleClickAction::None,
+                        ][i.min(3)];
+                    }
+                }
+                SettingControl::HdrMode => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.hdr_mode =
+                            [HdrMode::Auto, HdrMode::Always, HdrMode::Never][i.min(2)];
+                    }
+                }
+                SettingControl::ZoomQuality => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.zoom_quality = if i == 0 {
+                            ZoomQuality::Linear
+                        } else {
+                            ZoomQuality::Nearest
+                        };
+                    }
+                }
+                SettingControl::DisplayUnit => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.display_unit = if i == 0 {
+                            DisplayUnit::Point
+                        } else {
+                            DisplayUnit::Pixel
+                        };
+                    }
+                }
+                SettingControl::Background => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.background = [
+                            ImageBackground::Checkerboard,
+                            ImageBackground::Dark,
+                            ImageBackground::White,
+                        ][i.min(2)];
+                    }
+                }
+                SettingControl::SortKey => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.sort_key = SortKey::ALL[i.min(8)];
+                        rt.collection.sort_key = rt.prefs.sort_key;
+                        rt.collection.apply_sort_and_filter();
+                    }
+                }
+                SettingControl::SlideshowInterval => {
+                    if let Some(v) = slider() {
+                        rt.prefs.slideshow_interval = v;
+                    }
+                }
+                SettingControl::PinOpacity => {
+                    if let Some(v) = slider() {
+                        rt.prefs.pin_opacity = v;
+                        for pin in rt.pins.iter() {
+                            pin.setAlphaValue(v);
+                        }
+                    }
+                }
+                SettingControl::ThumbSize => {
+                    if let Some(v) = slider() {
+                        rt.prefs.thumbnail_size = v;
+                    }
+                }
+                SettingControl::ZoomSensitivity => {
+                    if let Some(v) = slider() {
+                        rt.prefs.zoom_sensitivity = v;
+                    }
+                }
+                SettingControl::AutoHideChrome => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.auto_hide_chrome = v;
+                    }
+                }
+                SettingControl::FixedTitlebar => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.fixed_titlebar = v;
+                    }
+                }
+                SettingControl::ShowBottomThumbnails => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.show_bottom_thumbnails = v;
+                    }
+                }
+                SettingControl::ShowHints => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.show_hints = v;
+                        rt.hints_visible = v;
+                        rt.hints_alpha = 0.0;
+                    }
+                }
+                SettingControl::LoopBrowsing => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.loop_browsing = v;
+                        rt.collection.loop_enabled = v;
+                    }
+                }
+                SettingControl::RandomPage => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.random_page = v;
+                    }
+                }
+                SettingControl::RecursiveSubfolders => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.recursive_subfolders = v;
+                    }
+                }
+                SettingControl::ScrollEnhance => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.scroll_enhance = v;
+                    }
+                }
+                SettingControl::ScrollSmoothing => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.scroll_smoothing = v;
+                    }
+                }
+                SettingControl::LongPressZoom => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.long_press_zoom = v;
+                    }
+                }
+                SettingControl::LogitechSideNav => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.logitech_side_nav = v;
+                    }
+                }
+                SettingControl::PinShadow => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.pin_shadow = v;
+                        for pin in rt.pins.iter() {
+                            pin.setHasShadow(v);
+                        }
+                    }
+                }
+                SettingControl::OcrEnabled => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.ocr_enabled = v;
+                    }
+                }
+                SettingControl::ShowOcrButton => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.show_ocr_button = v;
+                    }
+                }
+                SettingControl::SubjectLift => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.subject_lift_enabled = v;
+                    }
+                }
+                SettingControl::HideDockIcon => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.hide_dock_icon = v;
+                        NSApplication::sharedApplication(self.mtm()).setActivationPolicy(if v {
+                            NSApplicationActivationPolicy::Accessory
+                        } else {
+                            NSApplicationActivationPolicy::Regular
+                        });
+                    }
+                }
+                SettingControl::QuitOnLastClose => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.quit_on_last_window_close = v;
+                    }
+                }
+                SettingControl::ClearHistoryOnExit => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.clear_history_on_exit = v;
+                    }
+                }
+                SettingControl::ClearThumbCacheOnExit => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.clear_thumb_cache_on_exit = v;
+                    }
+                }
+                SettingControl::ShowLaunchGuide => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.show_launch_guide = v;
+                    }
+                }
+                SettingControl::GenerateThumbnails => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.generate_thumbnails = v;
+                    }
+                }
+                SettingControl::CursorAutoHide => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.cursor_auto_hide_fullscreen = v;
+                    }
+                }
+            }
+            if matches!(control, SettingControl::ZoomMode) {
+                rt.zoom_override = None;
+                rt.free_zoom = None;
+                rt.apply_layout(content_rect, screen, backing);
+            }
+            rt.save_prefs();
+        }
+        if matches!(
+            control,
+            SettingControl::ShowBottomThumbnails | SettingControl::ThumbSize
+        ) {
+            self.reapply_layout();
+        }
+        self.redraw();
+        self.refresh_overlays();
+        if matches!(control, SettingControl::ShowHints)
+            && self.ivars().runtime.borrow().prefs.show_hints
+        {
+            self.show_hints();
+        }
+    }
+}
+
+impl PicasaContentView {
+    #[allow(non_snake_case)]
+    fn initWithFrame(
+        this: objc2::rc::Allocated<Self>,
+        frame: NSRect,
+        runtime: SharedRuntime,
+    ) -> Retained<Self> {
+        let this = this.set_ivars(ContentViewIvars { runtime });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+
+    /// 画布交互后触发操作提示短暂显示并自动淡出。
+    fn notify_hints(&self) {
+        if let Some(delegate) = self
+            .window()
+            .and_then(|w| w.delegate())
+            .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+        {
+            delegate.show_hints();
+        }
+    }
+
+    /// 统一的画布平移入口：鼠标在图片上拖拽与 ⌥ + 滚轮「图片内移动」共用同一套逻辑，
+    /// 只是触发方式不同。
+    fn pan_viewport(&self, dx: f64, dy: f64) {
+        {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            rt.pan(dx, dy);
+        }
+        self.setNeedsDisplay(true);
+        self.notify_viewport_changed();
+        self.notify_hints();
+    }
+
+    /// 视口缩放/布局变化后通知委托：请求细节代理与视口高清补丁。
+    fn notify_viewport_changed(&self) {
+        if let Some(delegate) = self
+            .window()
+            .and_then(|w| w.delegate())
+            .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+        {
+            delegate.maybe_request_detail();
+            delegate.maybe_request_hd();
+        }
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ContentViewIvars]
+    struct PicasaContentView;
+
+    unsafe impl NSObjectProtocol for PicasaContentView {}
+
+    impl PicasaContentView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty_rect: NSRect) {
+            let bounds = self.bounds();
+            let h = bounds.size.height;
+            let rt = self.ivars().runtime.borrow();
+            let Some(ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let cg = ctx.CGContext();
+            let left = rt.canvas_left;
+            unsafe { CGContext::save_g_state(Some(&cg)) };
+
+            let bg = if rt.slideshow_active {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                match rt.prefs.background {
+                    ImageBackground::Dark => [0.08, 0.08, 0.09, 1.0],
+                    ImageBackground::White => [1.0, 1.0, 1.0, 1.0],
+                    ImageBackground::Checkerboard => [0.18, 0.18, 0.19, 1.0],
+                }
+            };
+            unsafe {
+                CGContext::set_fill_color(Some(&cg), bg.as_ptr());
+                CGContext::fill_rect(Some(&cg), CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(bounds.size.width, bounds.size.height)));
+            }
+            if !rt.slideshow_active && rt.prefs.background == ImageBackground::Checkerboard {
+                let tile = 12.0;
+                let cols = (bounds.size.width / tile).ceil() as usize;
+                let rows = (bounds.size.height / tile).ceil() as usize;
+                unsafe { CGContext::set_fill_color(Some(&cg), [0.24, 0.24, 0.25, 1.0].as_ptr()) };
+                for r in 0..rows {
+                    for c in 0..cols {
+                        if (r + c) % 2 == 0 {
+                            unsafe {
+                                CGContext::fill_rect(
+                                    Some(&cg),
+                                    CGRect::new(CGPoint::new(c as f64 * tile, r as f64 * tile), CGSize::new(tile, tile)),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(decoded) = rt.decoded.as_ref() {
+                let img = rt.layout.image;
+                let backing = self
+                    .window()
+                    .map(|w| w.backingScaleFactor())
+                    .unwrap_or(2.0);
+                let (iw, ih) = (
+                    decoded.info.pixel_width as f64,
+                    decoded.info.pixel_height as f64,
+                );
+                // 当前视口内可见的图像区域（视图坐标，左上原点）
+                let vx0 = img.x.max(0.0);
+                let vy0 = img.y.max(0.0);
+                let vx1 = (img.x + img.width).min(bounds.size.width);
+                let vy1 = (img.y + img.height).min(bounds.size.height);
+                // 高清补丁完全覆盖可见区域时，跳过底层整图绘制（避免每帧重采样大图）
+                let patch_covers = rt.patch.as_ref().is_some_and(|p| {
+                    iw > 0.0
+                        && ih > 0.0
+                        && vx1 > vx0
+                        && vy1 > vy0
+                        && {
+                            let (px, py, pw, ph) = p.source;
+                            let rx0 = img.x + px / iw * img.width + 0.5;
+                            let ry0 = img.y + py / ih * img.height + 0.5;
+                            let rx1 = img.x + (px + pw) / iw * img.width - 0.5;
+                            let ry1 = img.y + (py + ph) / ih * img.height - 0.5;
+                            rx0 <= vx0 && ry0 <= vy0 && rx1 >= vx1 && ry1 >= vy1
+                        }
+                });
+                let quality = match rt.prefs.zoom_quality {
+                    ZoomQuality::Linear => CGInterpolationQuality::High,
+                    ZoomQuality::Nearest => CGInterpolationQuality::None,
+                };
+                if !patch_covers {
+                    let rect = CGRect::new(
+                        CGPoint::new(left + img.x, h - img.y - img.height),
+                        CGSize::new(img.width, img.height),
+                    );
+                    // 显示层始终是降采样代理（或普通图本身），避免对原图做全量重采样；
+                    // 放大超过显示层分辨率且细节层已就绪时，改用细节层保留清晰度。
+                    let display_w = imageio::image_size(&decoded.display).0 as f64;
+                    let source = match decoded.detail.as_ref() {
+                        Some(detail) if img.width * backing > display_w * 1.05 => detail,
+                        _ => &decoded.display,
+                    };
+                    unsafe {
+                        CGContext::set_interpolation_quality(Some(&cg), quality);
+                        CGContext::draw_image(Some(&cg), rect, Some(source));
+                    }
+                }
+                // 视口高清补丁：按原图区域映射回当前布局，1:1 屏幕像素绘制
+                if let Some(patch) = rt.patch.as_ref()
+                    && iw > 0.0
+                    && ih > 0.0
+                {
+                    let (px, py, pw, ph) = patch.source;
+                    let pr = Rect {
+                        x: img.x + px / iw * img.width,
+                        y: img.y + py / ih * img.height,
+                        width: pw / iw * img.width,
+                        height: ph / ih * img.height,
+                    };
+                    if pr.x < bounds.size.width
+                        && pr.y < bounds.size.height
+                        && pr.x + pr.width > 0.0
+                        && pr.y + pr.height > 0.0
+                    {
+                        let rect = CGRect::new(
+                            CGPoint::new(left + pr.x, h - pr.y - pr.height),
+                            CGSize::new(pr.width, pr.height),
+                        );
+                        unsafe {
+                            CGContext::set_interpolation_quality(Some(&cg), quality);
+                            CGContext::draw_image(Some(&cg), rect, Some(&patch.image));
+                        }
+                    }
+                }
+            }
+            if let Some(crop) = rt.crop_preview {
+                let img = rt.layout.image;
+                let rect = CGRect::new(
+                    CGPoint::new(left + img.x + crop.x, h - (img.y + crop.y + crop.height)),
+                    CGSize::new(crop.width, crop.height),
+                );
+                unsafe {
+                    CGContext::set_stroke_color(Some(&cg), [1.0, 0.85, 0.2, 1.0].as_ptr());
+                    CGContext::set_line_width(Some(&cg), 2.0);
+                    CGContext::stroke_rect(Some(&cg), rect);
+                }
+            }
+            unsafe { CGContext::restore_g_state(Some(&cg)) };
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let Some(chars) = event.charactersIgnoringModifiers() else {
+                return;
+            };
+            let key = key_name(&chars.to_string(), event.keyCode());
+            let delegate = self
+                .window()
+                .and_then(|w| w.delegate())
+                .and_then(|d| d.downcast::<PicasaAppDelegate>().ok());
+            // 幻灯片播放中：Esc 退出、空格暂停/继续、左右方向键手动翻页。
+            if self.ivars().runtime.borrow().slideshow_active {
+                if let Some(delegate) = delegate.as_ref() {
+                    match key.as_str() {
+                        "Esc" => delegate.stop_slideshow(true),
+                        "Space" => delegate.toggle_slideshow_pause(),
+                        "Left" | "Up" => delegate.slideshow_step(false),
+                        "Right" | "Down" => delegate.slideshow_step(true),
+                        _ => {}
+                    }
+                }
+                return;
+            }
+            // 底部缩略图栏可见时：方向键直接切换图片（左右/上下）并滚动选中项，
+            // 不依赖快捷键自定义，避免点击缩略图后键盘失效。
+            if self.ivars().runtime.borrow().bottom_bar_visible()
+                && matches!(
+                    key.as_str(),
+                    "Left" | "Right" | "Up" | "Down" | "Home" | "End" | "PageUp" | "PageDown"
+                )
+                && let Some(delegate) = delegate.as_ref()
+            {
+                delegate.navigate_strip_key(&key);
+                delegate.show_hints();
+                return;
+            }
+            let flags = event.modifierFlags();
+            let cmd = flags.contains(NSEventModifierFlags::Command);
+            let alt = flags.contains(NSEventModifierFlags::Option);
+            let ctrl = flags.contains(NSEventModifierFlags::Control);
+            let shift = flags.contains(NSEventModifierFlags::Shift);
+            let rt = self.ivars().runtime.borrow();
+            let prefs = rt.prefs.clone();
+            drop(rt);
+
+            let mut matched = None;
+            for action in Action::ALL {
+                let combo = KeyCombo::parse(prefs.shortcut(action).unwrap_or_else(|| default_combo(action)));
+                if combo.matches(&key, cmd, alt, ctrl, shift) {
+                    matched = Some(action);
+                    break;
+                }
+            }
+            let Some(action) = matched else { return };
+            let delegate = self.window().and_then(|w| w.delegate()).and_then(|d| d.downcast::<PicasaAppDelegate>().ok());
+            if let Some(delegate) = delegate {                if let Some(cmd) = action_to_command(action) {
+                    delegate.handle_command(cmd);
+                }
+                delegate.show_hints();
+                self.setNeedsDisplay(true);
+            }
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            if self.ivars().runtime.borrow().slideshow_active
+                && let Some(delegate) = self
+                    .window()
+                    .and_then(|w| w.delegate())
+                    .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+            {
+                delegate.stop_slideshow(true);
+            }
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            if self.ivars().runtime.borrow().slideshow_active {
+                return;
+            }
+            let flags = event.modifierFlags();
+            let cmd = flags.contains(NSEventModifierFlags::Command);
+            let alt = flags.contains(NSEventModifierFlags::Option);
+            let dy = event.scrollingDeltaY();
+            let dx = event.scrollingDeltaX();
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let loc = event.locationInWindow();
+            let h = self.bounds().size.height;
+            let lx = loc.x - rt.canvas_left;
+            let ly = h - loc.y;
+            if lx < 0.0 || ly < 0.0 || lx > rt.layout.window.width || ly > rt.layout.window.height {
+                return;
+            }
+            let anchor = (lx, ly);
+            let action = if cmd {
+                WheelBase::Page
+            } else if alt {
+                WheelBase::Pan
+            } else {
+                rt.prefs.wheel_base
+            };
+            if action == WheelBase::Pan {
+                // 滚轮「图片内移动」/ ⌥ + 滚轮：走统一的画布平移入口，遵守“自然滚动”偏好。
+                let scale = if event.hasPreciseScrollingDeltas() {
+                    1.0
+                } else {
+                    40.0
+                };
+                let (px, py) = (dx * scale, dy * scale);
+                drop(rt);
+                self.pan_viewport(px, py);
+                return;
+            }
+            match action {
+                WheelBase::Zoom => {
+                    let factor = (1.0 + dy * 0.002 * rt.prefs.zoom_sensitivity).clamp(0.2, 8.0);
+                    rt.zoom_by(factor, anchor);
+                }
+                WheelBase::Page => {
+                    let delta = (-dy + dx).abs();
+                    if delta > 8.0 {
+                        let _ = if dy + dx >= 0.0 { rt.previous() } else { rt.next() };
+                    }
+                }
+                WheelBase::Pan => {}
+            }
+            drop(rt);
+            self.setNeedsDisplay(true);
+            self.notify_viewport_changed();
+            self.notify_hints();
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, event: &NSEvent) {
+            if self.ivars().runtime.borrow().slideshow_active {
+                return;
+            }
+            // 菜单项 action 是 `menuAction:`，挂在 AppDelegate 上，而不是本视图。
+            let Some(delegate) = self
+                .window()
+                .and_then(|w| w.delegate())
+                .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+            else {
+                return;
+            };
+            let menu = context_menu(&delegate);
+            // popUpMenu 的坐标相对 `inView`，需把窗口坐标转成本视图坐标。
+            let point = self.convertPoint_fromView(event.locationInWindow(), None);
+            menu.popUpMenuPositioningItem_atLocation_inView(None, point, Some(self));
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            if self.ivars().runtime.borrow().slideshow_active {
+                return;
+            }
+            let loc = event.locationInWindow();
+            let backing = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+            let h = self.bounds().size.height;
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let lx = loc.x - rt.canvas_left;
+            if rt.crop_active {
+                rt.crop_start = Some((lx, h - loc.y));
+                rt.drag_pan_image = false;
+                rt.drag_start = None;
+                return;
+            }
+            let img = rt.layout.image;
+            let ly = h - loc.y;
+            // 落在图片上：本次拖拽走与 ⌥ + 滚轮相同的平移逻辑；空白处仍按设置移动窗口。
+            rt.drag_pan_image = rt.decoded.is_some()
+                && lx >= img.x
+                && lx <= img.x + img.width
+                && ly >= img.y
+                && ly <= img.y + img.height;
+            rt.drag_start = Some((lx, loc.y));
+            rt.drag_moved = false;
+            rt.drag_distance = 0.0;
+            if event.clickCount() == 2 {
+                match rt.prefs.double_click_action {
+                    DoubleClickAction::ZoomToggle => {
+                        if rt.zoom_toggle_saved.take().is_some() {
+                            rt.set_zoom_override(ZoomMode::FitWindow, backing);
+                        } else {
+                            rt.zoom_toggle_saved = Some(rt.layout.image);
+                            let factor = rt.prefs.double_click_zoom_factor;
+                            rt.zoom_by(factor, (lx, h - loc.y));
+                        }
+                    }
+                    DoubleClickAction::Fullscreen => {
+                        if let Some(win) = self.window() {
+                            win.toggleFullScreen(None);
+                        }
+                    }
+                    DoubleClickAction::Close => {
+                        if let Some(win) = self.window() {
+                            win.close();
+                        }
+                    }
+                    DoubleClickAction::None => {}
+                }
+                // 双击动作已在按下时处理，抬起时不再作为单击切换界面。
+                rt.drag_start = None;
+                rt.drag_pan_image = false;
+                rt.drag_moved = false;
+                drop(rt);
+                self.notify_viewport_changed();
+                self.notify_hints();
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let loc = event.locationInWindow();
+            let h = self.bounds().size.height;
+            let lx = loc.x - rt.canvas_left;
+            if rt.crop_active {
+                if let Some(start) = rt.crop_start {
+                    let cur = (lx, h - loc.y);
+                    let img = rt.layout.image;
+                    let x = start.0.min(cur.0).max(img.x) - img.x;
+                    let y = start.1.min(cur.1).max(img.y) - img.y;
+                    let w = (start.0 - cur.0).abs().min(img.x + img.width - (x + img.x));
+                    let ht = (start.1 - cur.1).abs().min(img.y + img.height - (y + img.y));
+                    rt.crop_preview = Some(CropRect { x, y, width: w.max(1.0), height: ht.max(1.0) });
+                    self.setNeedsDisplay(true);
+                }
+                return;
+            }
+            let Some(start) = rt.drag_start else {
+                return;
+            };
+            let dx = lx - start.0;
+            let dy = loc.y - start.1;
+            rt.drag_start = Some((lx, loc.y));
+            rt.drag_distance += (dx * dx + dy * dy).sqrt();
+            if rt.drag_distance > 2.0 {
+                rt.drag_moved = true;
+            }
+            if rt.drag_pan_image {
+                // 在预览图片上拖拽：与 ⌥ + 滚轮「图片内移动」共用同一平移逻辑，内容跟随鼠标。
+                drop(rt);
+                self.pan_viewport(dx, -dy);
+                return;
+            }
+            if rt.prefs.drag_action == DragAction::MoveWindow
+                && let Some(win) = self.window()
+            {
+                let frame = win.frame();
+                win.setFrameOrigin(NSPoint::new(frame.origin.x + dx, frame.origin.y - dy));
+            }
+            drop(rt);
+            self.notify_hints();
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {
+            let backing = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+            let mut rt = self.ivars().runtime.borrow_mut();
+            // 只有“按下后未发生拖动”的单击才切换界面，拖拽平移不再误触工具栏显隐。
+            let was_click = rt.drag_start.is_some() && !rt.drag_moved && !rt.crop_active;
+            rt.drag_start = None;
+            rt.drag_pan_image = false;
+            rt.drag_moved = false;
+            rt.drag_distance = 0.0;
+            if rt.crop_active {
+                if let Some(crop) = rt.crop_preview.take() {
+                    rt.edit.crop = Some(crop);
+                    rt.crop_active = false;
+                    rt.crop_start = None;
+                    if let Err(e) = rt.apply_edit_to_decoded() {
+                        eprintln!("裁剪失败：{e}");
+                    }
+                    rt.set_zoom_override(ZoomMode::FitWindow, backing);
+                }
+                self.setNeedsDisplay(true);
+            }
+            drop(rt);
+            if was_click {
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    rt.chrome_visible = !rt.chrome_visible;
+                }
+                if let Some(delegate) = self
+                    .window()
+                    .and_then(|w| w.delegate())
+                    .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+                {
+                    delegate.refresh_overlays();
+                }
+            }
+            self.notify_viewport_changed();
+            self.notify_hints();
+        }
+
+        #[unsafe(method(otherMouseDown:))]
+        fn other_mouse_down(&self, event: &NSEvent) {
+            if !self.ivars().runtime.borrow().prefs.logitech_side_nav {
+                return;
+            }
+            {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                match event.buttonNumber() {
+                    3 => { let _ = rt.previous(); }
+                    4 => { let _ = rt.next(); }
+                    _ => {}
+                }
+            }
+            self.setNeedsDisplay(true);
+            self.notify_hints();
+        }
+
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify(&self, event: &NSEvent) {
+            if self.ivars().runtime.borrow().slideshow_active {
+                return;
+            }
+            let factor = 1.0 + event.magnification() * 0.5;
+            let loc = event.locationInWindow();
+            let h = self.bounds().size.height;
+            let left = self.ivars().runtime.borrow().canvas_left;
+            self.ivars()
+                .runtime
+                .borrow_mut()
+                .zoom_by(factor.clamp(0.5, 2.0), (loc.x - left, h - loc.y));
+            self.setNeedsDisplay(true);
+            self.notify_viewport_changed();
+            self.notify_hints();
+        }
+
+        #[unsafe(method(swipeWithEvent:))]
+        fn swipe(&self, event: &NSEvent) {
+            let dx = event.deltaX();
+            // 幻灯片播放中：双指左右滑动按沉浸模式翻页（与方向键一致），不打断预解码流程。
+            if self.ivars().runtime.borrow().slideshow_active {
+                let delegate = self
+                    .window()
+                    .and_then(|w| w.delegate())
+                    .and_then(|d| d.downcast::<PicasaAppDelegate>().ok());
+                if let Some(delegate) = delegate.as_ref() {
+                    if dx > 0.0 {
+                        delegate.slideshow_step(false);
+                    } else if dx < 0.0 {
+                        delegate.slideshow_step(true);
+                    }
+                }
+                return;
+            }
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if dx > 0.0 {
+                let _ = rt.previous();
+            } else if dx < 0.0 {
+                let _ = rt.next();
+            }
+            drop(rt);
+            self.setNeedsDisplay(true);
+            self.notify_hints();
+        }
+    }
+);
+
+define_class!(
+    /// 置顶贴图面板：无边框但可成为 key window，点击后接收 ESC 关闭。
+    #[unsafe(super = NSPanel)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct PicasaPinPanel;
+
+    unsafe impl NSObjectProtocol for PicasaPinPanel {}
+
+    impl PicasaPinPanel {
+        #[unsafe(method(canBecomeKeyWindow))]
+        fn can_become_key_window(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(canBecomeMainWindow))]
+        fn can_become_main_window(&self) -> bool {
+            false
+        }
+    }
+);
+
+impl PicasaPinPanel {
+    fn new(mtm: MainThreadMarker, rect: NSRect, style: NSWindowStyleMask) -> Retained<Self> {
+        let alloc = Self::alloc(mtm).set_ivars(());
+        unsafe {
+            msg_send![
+                super(alloc),
+                initWithContentRect: rect,
+                styleMask: style,
+                backing: NSBackingStoreType::Buffered,
+                defer: false
+            ]
+        }
+    }
+}
+
+define_class!(
+    /// 贴图关闭按钮：即使应用未激活也响应首次点击。
+    #[unsafe(super = NSButton)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = ()]
+    struct PinCloseButton;
+
+    unsafe impl NSObjectProtocol for PinCloseButton {}
+
+    impl PinCloseButton {
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
+            true
+        }
+    }
+);
+
+impl PinCloseButton {
+    fn new(frame: NSRect) -> Retained<Self> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let alloc = Self::alloc(mtm).set_ivars(());
+        unsafe { msg_send![super(alloc), initWithFrame: frame] }
+    }
+}
+
+impl PicasaPinView {
+    #[allow(non_snake_case)]
+    fn initWithFrame(
+        this: objc2::rc::Allocated<Self>,
+        frame: NSRect,
+        image: CFRetained<CGImage>,
+        base_size: (f64, f64),
+        runtime: SharedRuntime,
+    ) -> Retained<Self> {
+        let this = this.set_ivars(PinViewIvars {
+            image: RefCell::new(Some(image)),
+            base_size: Cell::new(base_size),
+            zoom: Cell::new(1.0),
+            close_button: RefCell::new(None),
+            tracking_area: RefCell::new(None),
+            runtime,
+        });
+        unsafe { msg_send![super(this), initWithFrame: frame] }
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSView)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = PinViewIvars]
+    struct PicasaPinView;
+
+    unsafe impl NSObjectProtocol for PicasaPinView {}
+
+    impl PicasaPinView {
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            true
+        }
+
+        #[unsafe(method(acceptsFirstMouse:))]
+        fn accepts_first_mouse(&self, _event: &NSEvent) -> bool {
+            true
+        }
+
+        /// 跟踪鼠标进入/移出图片视图，控制关闭按钮显隐。
+        #[unsafe(method(updateTrackingAreas))]
+        fn update_tracking_areas(&self) {
+            if let Some(old) = self.ivars().tracking_area.borrow_mut().take() {
+                self.removeTrackingArea(&old);
+            }
+            let options = NSTrackingAreaOptions::MouseEnteredAndExited
+                | NSTrackingAreaOptions::ActiveAlways
+                | NSTrackingAreaOptions::InVisibleRect;
+            let area = unsafe {
+                NSTrackingArea::initWithRect_options_owner_userInfo(
+                    NSTrackingArea::alloc(),
+                    self.bounds(),
+                    options,
+                    Some(self),
+                    None,
+                )
+            };
+            self.addTrackingArea(&area);
+            *self.ivars().tracking_area.borrow_mut() = Some(area);
+        }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            let inside = {
+                let loc = self.convertPoint_fromView(event.locationInWindow(), None);
+                self.point_in_image(loc)
+            };
+            self.set_close_visible(inside);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            self.set_close_visible(false);
+        }
+
+        #[unsafe(method(drawRect:))]
+        fn draw_rect(&self, _dirty: NSRect) {
+            let bounds = self.bounds();
+            let Some(ctx) = NSGraphicsContext::currentContext() else {
+                return;
+            };
+            let cg = ctx.CGContext();
+            unsafe { CGContext::save_g_state(Some(&cg)) };
+            unsafe { CGContext::clear_rect(Some(&cg), bounds) };
+            if let Some(img) = self.ivars().image.borrow().as_ref() {
+                let (iw, ih) = imageio::image_size(img);
+                let iw = iw.max(1) as f64;
+                let ih = ih.max(1) as f64;
+                // 始终按窗口等比完整绘制整张图片并居中，避免只显示局部。
+                let fit = (bounds.size.width / iw).min(bounds.size.height / ih);
+                let w = iw * fit;
+                let h = ih * fit;
+                let rect = CGRect::new(
+                    CGPoint::new((bounds.size.width - w) / 2.0, (bounds.size.height - h) / 2.0),
+                    CGSize::new(w, h),
+                );
+                unsafe {
+                    CGContext::set_interpolation_quality(Some(&cg), CGInterpolationQuality::High);
+                    CGContext::draw_image(Some(&cg), rect, Some(img));
+                }
+            }
+            unsafe { CGContext::restore_g_state(Some(&cg)) };
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            let is_esc = event.keyCode() == 53
+                || event
+                    .charactersIgnoringModifiers()
+                    .is_some_and(|chars| {
+                        let text = chars.to_string();
+                        text == "\u{1b}" || text.eq_ignore_ascii_case("esc")
+                    });
+            if is_esc {
+                self.close_window();
+            }
+        }
+
+        #[unsafe(method(cancelOperation:))]
+        fn cancel_operation(&self, _sender: Option<&AnyObject>) {
+            self.close_window();
+        }
+
+        #[unsafe(method(closePin:))]
+        fn close_pin(&self, _sender: Option<&AnyObject>) {
+            self.close_window();
+        }
+
+        #[unsafe(method(scrollWheel:))]
+        fn scroll_wheel(&self, event: &NSEvent) {
+            let dy = event.scrollingDeltaY();
+            let old_zoom = self.ivars().zoom.get();
+            let desired = (old_zoom * (1.0 + dy * 0.003).clamp(0.5, 2.0)).clamp(0.25, 6.0);
+            let (base_w, base_h) = self.ivars().base_size.get();
+            let Some(win) = self.window() else {
+                return;
+            };
+            let screen = win
+                .screen()
+                .or_else(|| NSScreen::mainScreen(self.mtm()))
+                .map(|s| s.visibleFrame());
+            let mut new_zoom = desired;
+            if let Some(visible) = screen {
+                let max_zoom = ((visible.size.width * 0.9) / base_w)
+                    .min((visible.size.height * 0.9) / base_h)
+                    .max(0.25);
+                new_zoom = new_zoom.min(max_zoom);
+            }
+            let nw = (base_w * new_zoom).max(32.0);
+            let nh = (base_h * new_zoom).max(32.0);
+            let frame = win.frame();
+            let cx = frame.origin.x + frame.size.width / 2.0;
+            let cy = frame.origin.y + frame.size.height / 2.0;
+            let mut nx = cx - nw / 2.0;
+            let mut ny = cy - nh / 2.0;
+            if let Some(visible) = screen {
+                nx = nx.clamp(
+                    visible.origin.x,
+                    (visible.origin.x + visible.size.width - nw).max(visible.origin.x),
+                );
+                ny = ny.clamp(
+                    visible.origin.y,
+                    (visible.origin.y + visible.size.height - nh).max(visible.origin.y),
+                );
+            }
+            win.setFrame_display(NSRect::new(NSPoint::new(nx, ny), NSSize::new(nw, nh)), true);
+            self.ivars().zoom.set(new_zoom);
+            self.setNeedsDisplay(true);
+        }
+
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, event: &NSEvent) {
+            // 点击贴图先让它成为 key window 并取得焦点，之后可直接按 ESC 关闭。
+            if let Some(win) = self.window() {
+                win.makeKeyAndOrderFront(None);
+                win.makeFirstResponder(Some(self));
+            }
+            if event.clickCount() == 2 {
+                self.close_window();
+            }
+        }
+
+        #[unsafe(method(mouseDragged:))]
+        fn mouse_dragged(&self, event: &NSEvent) {
+            if let Some(win) = self.window() {
+                let frame = win.frame();
+                win.setFrameOrigin(NSPoint::new(
+                    frame.origin.x + event.deltaX(),
+                    frame.origin.y - event.deltaY(),
+                ));
+            }
+        }
+
+        #[unsafe(method(rightMouseDown:))]
+        fn right_mouse_down(&self, _event: &NSEvent) {
+            self.close_window();
+        }
+    }
+);
+
+impl PicasaPinView {
+    fn set_close_button(&self, button: Retained<NSButton>) {
+        button.setHidden(true);
+        *self.ivars().close_button.borrow_mut() = Some(button);
+    }
+
+    fn set_close_visible(&self, visible: bool) {
+        if let Some(button) = self.ivars().close_button.borrow().as_ref() {
+            button.setHidden(!visible);
+        }
+    }
+
+    /// 点（视图坐标，左下原点）是否位于图片实际显示区域内。
+    fn point_in_image(&self, point: NSPoint) -> bool {
+        let bounds = self.bounds();
+        let Some(img) = self.ivars().image.borrow().clone() else {
+            return false;
+        };
+        let (iw, ih) = imageio::image_size(&img);
+        let iw = iw.max(1) as f64;
+        let ih = ih.max(1) as f64;
+        let fit = (bounds.size.width / iw).min(bounds.size.height / ih);
+        let w = iw * fit;
+        let h = ih * fit;
+        let x = (bounds.size.width - w) / 2.0;
+        let y = (bounds.size.height - h) / 2.0;
+        point.x >= x && point.x <= x + w && point.y >= y && point.y <= y + h
+    }
+
+    fn close_window(&self) {
+        if let Some(win) = self.window() {
+            let ptr = Retained::as_ptr(&win) as usize;
+            win.close();
+            let runtime = self.ivars().runtime.clone();
+            runtime
+                .borrow_mut()
+                .pins
+                .retain(|pin| Retained::as_ptr(pin) as usize != ptr);
+        }
+    }
+}
+
+fn random_other_index(len: usize, current: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
+    let salt = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as usize)
+        .unwrap_or(1);
+    let mut n = salt % len;
+    if n == current {
+        n = (n + 1) % len;
+    }
+    n
+}
+
+fn default_combo(action: Action) -> &'static str {
+    default_shortcuts()
+        .into_iter()
+        .find(|(a, _)| *a == action)
+        .map(|(_, c)| c)
+        .unwrap_or("")
+}
+
+fn key_name(chars: &str, code: u16) -> String {
+    // 方向键 / Home / End / PageUp / PageDown：优先使用虚拟键码，避免被
+    // charactersIgnoringModifiers 返回的私有区 Unicode 字符抢先匹配成单字符。
+    match code {
+        123 => return "Left".into(),
+        124 => return "Right".into(),
+        125 => return "Down".into(),
+        126 => return "Up".into(),
+        115 => return "Home".into(),
+        119 => return "End".into(),
+        116 => return "PageUp".into(),
+        121 => return "PageDown".into(),
+        53 => return "Esc".into(),
+        51 => return "Backspace".into(),
+        _ => {}
+    }
+    match chars {
+        "\u{1b}" => "Esc".into(),
+        "\r" | "\u{3}" => "Return".into(),
+        "\u{7f}" => "Backspace".into(),
+        "\t" => "Tab".into(),
+        " " => "Space".into(),
+        other if other.chars().count() == 1 => other.to_ascii_lowercase(),
+        _ => chars.trim().to_owned(),
+    }
+}
+
+/// 语言枚举转哈希用编码。
+fn lang_code(lang: Language) -> u8 {
+    match lang {
+        Language::SimplifiedChinese => 0,
+        Language::TraditionalChinese => 1,
+        Language::English => 2,
+    }
+}
+
+/// 递归更新侧栏行按钮的选中态（文件夹 / 当前图片 / 最近文件）。
+fn walk_sidebar_buttons(
+    view: &NSView,
+    rows: &[SidebarAction],
+    current_path: Option<&Path>,
+    current_folder: Option<&Path>,
+) {
+    for sub in view.subviews().iter() {
+        if let Some(btn) = sub.downcast_ref::<NSButton>() {
+            let tag = btn.tag();
+            if tag < SIDEBAR_TAG_BASE {
+                continue;
+            }
+            let idx = (tag - SIDEBAR_TAG_BASE) as usize;
+            let Some(action) = rows.get(idx) else {
+                continue;
+            };
+            let selected = match action {
+                SidebarAction::OpenTreeImage(p) | SidebarAction::OpenRecentFile(p) => {
+                    current_path.is_some_and(|c| c == p.as_path())
+                }
+                SidebarAction::OpenTreeFolder(p) | SidebarAction::OpenRecentFolder(p) => {
+                    current_folder.is_some_and(|c| c == p.as_path())
+                }
+                _ => false,
+            };
+            style_sidebar_item(btn, selected);
+        } else {
+            walk_sidebar_buttons(&sub, rows, current_path, current_folder);
+        }
+    }
+}
+
+fn action_to_command(action: Action) -> Option<Command> {
+    Some(match action {
+        Action::Next => Command::Next,
+        Action::Previous => Command::Previous,
+        Action::First => Command::First,
+        Action::Last => Command::Last,
+        Action::ZoomIn => Command::ZoomIn,
+        Action::ZoomOut => Command::ZoomOut,
+        Action::ZoomActual => Command::ActualSize,
+        Action::ZoomFit => Command::FitWindow,
+        Action::CloseWindow => Command::CloseWindow,
+        Action::DeleteSilent => Command::DeleteSilent,
+        Action::DeleteAsk => Command::Delete,
+        Action::Slideshow => Command::Slideshow,
+        Action::PinToDesktop => Command::OpenPin,
+        Action::RotateLeft => Command::RotateLeft,
+        Action::RotateRight => Command::RotateRight,
+        Action::FlipVertical => Command::FlipVertical,
+        Action::FlipHorizontal => Command::FlipHorizontal,
+        Action::Crop => Command::Crop,
+        Action::ToggleFullscreen => Command::Fullscreen,
+        Action::ToggleGallery => Command::ToggleThumbnails,
+        Action::ToggleSidebar => Command::ToggleSidebar,
+        Action::ToggleThumbnails => Command::ToggleThumbnails,
+        Action::ToggleHints => Command::ToggleHints,
+        Action::ToggleTagsView => Command::ToggleTagsView,
+        Action::ToggleChrome => Command::HideUi,
+        Action::OpenSettings => Command::Settings,
+        Action::ShowInfo => Command::ShowInfo,
+        Action::CopyImage => Command::CopyImage,
+        Action::Paste => Command::PasteAsPin,
+        Action::RandomPage => Command::RandomPage,
+        Action::ScrollMode => Command::HideUi,
+        Action::ShowShortcuts => Command::ShowShortcuts,
+    })
+}
+
+/// 递归收集浮层里的缩略图按钮（跳过工具栏等其它按钮）。
+fn collect_thumb_buttons(view: &NSView, out: &mut Vec<Retained<NSButton>>) {
+    for sub in view.subviews().iter() {
+        if let Ok(btn) = sub.clone().downcast::<NSButton>() {
+            let tag = btn.tag();
+            if (THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+                out.push(btn);
+            }
+        } else {
+            collect_thumb_buttons(&sub, out);
+        }
+    }
+}
+
+/// 启动应用主循环。
+pub fn run(args: Vec<String>, pin: bool) -> anyhow::Result<()> {
+    let _ = LAUNCH_ARGS.set(args);
+    let _ = LAUNCH_PIN.set(pin);
+    let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("必须在主线程启动"))?;
+    let config_path = Preferences::default_path()?;
+    let prefs = Preferences::load(&config_path)?;
+    let runtime = Runtime::new(prefs, config_path);
+    let shared = std::rc::Rc::new(std::cell::RefCell::new(runtime));
+    let app = NSApplication::sharedApplication(mtm);
+    let delegate = PicasaAppDelegate::new(mtm, shared);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    app.run();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrow_and_navigation_keys_map_by_keycode() {
+        assert_eq!(key_name("\u{F702}", 123), "Left");
+        assert_eq!(key_name("\u{F703}", 124), "Right");
+        assert_eq!(key_name("", 125), "Down");
+        assert_eq!(key_name("", 126), "Up");
+        assert_eq!(key_name("", 115), "Home");
+        assert_eq!(key_name("", 119), "End");
+        assert_eq!(key_name("", 116), "PageUp");
+        assert_eq!(key_name("", 121), "PageDown");
+        assert_eq!(key_name("\u{1b}", 53), "Esc");
+        assert_eq!(key_name("g", 5), "g");
+    }
+}
