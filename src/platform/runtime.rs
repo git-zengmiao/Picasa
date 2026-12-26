@@ -470,6 +470,14 @@ define_class!(
             if !rt.fs_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
                 return;
             }
+            // 裁剪是模态会话：目录扫描会重建集合并触发后台重新解码，而解码结果
+            // 落地时 reset_for_new_image() 会清掉 crop_active，让用户感觉「被取消」。
+            // 因此把变动延后到退出裁剪后再处理（定时器 0.12s 后自动重试）。
+            if rt.crop_active {
+                rt.fs_changed
+                    .store(true, std::sync::atomic::Ordering::Release);
+                return;
+            }
             if let Some(folder) = rt.collection.folder.clone() {
                 let current = rt.collection.current_path();
                 let entries = rt.scan_folder(&folder);
@@ -1617,36 +1625,54 @@ impl PicasaAppDelegate {
                 Ok(Payload::Decoded { path, decoded }) => {
                     let decoded = (*decoded).0;
                     let mut rt = self.ivars().runtime.borrow_mut();
-                    if rt.collection.current_path().as_deref() == Some(path.as_path()) {
-                        // 编辑结果只在内存里、尚未写盘时，目录变化等原因触发的重新解码
-                        // 不能用磁盘原图覆盖掉裁剪预览；翻到别的文件时路径不同，正常回填。
-                        let edited_current = rt.edited_since_load
-                            && rt.decoded.as_ref().is_some_and(|d| d.info.path == path);
-                        if edited_current {
-                            continue;
-                        }
-                        rt.original = Some(decoded.image.clone());
-                        rt.decoded = Some(decoded);
-                        rt.frame_index = 0;
-                        rt.detail_requested = false;
-                        rt.edited_since_load = false;
-                        rt.detail_generation = rt.detail_generation.wrapping_add(1);
-                        rt.reset_for_new_image();
-                        if rt.slideshow_active {
-                            // 幻灯片始终按适应窗口展示，不受用户全局缩放模式影响。
-                            rt.zoom_override = Some(ZoomMode::FitWindow);
-                            rt.free_zoom = None;
-                        }
-                        rt.last_error = None;
-                        if let Some(size) = content_size {
-                            rt.apply_layout(
-                                Rect::new(0.0, 0.0, size.width, size.height),
-                                screen,
-                                backing,
-                            );
-                        }
-                        decode_done = true;
+                    if rt.collection.current_path().as_deref() != Some(path.as_path()) {
+                        // 翻页后才返回的过期解码结果，直接丢弃。
+                        continue;
                     }
+                    // 模态裁剪期间一律不落地解码：打开大图时在途的解码任务、
+                    // 或目录变动触发的重新解码若在此刻回填，会走 reset_for_new_image()
+                    // 清掉 crop_active，静默把用户正在调整的选区退回预览界面。
+                    // 结果本身与当前显示的是同一文件，直接丢弃即可；若文件确被外部
+                    // 改动，FSEvents 会置位，退出裁剪后由 fs_changed_tick 补做刷新。
+                    if rt.crop_blocks_decode(&path) {
+                        continue;
+                    }
+                    // 编辑结果只在内存里、尚未写盘时，目录变化等原因触发的重新解码
+                    // 不能用磁盘原图覆盖掉裁剪预览。
+                    let edited_current = rt.edited_since_load
+                        && rt.decoded.as_ref().is_some_and(|d| d.info.path == path);
+                    if edited_current {
+                        continue;
+                    }
+                    // 同一文件的刷新（目录变动）不能重置用户当前的缩放/视野，
+                    // 否则取消裁剪后界面又跳回适应窗口；只有切图才回到默认视野。
+                    let same_image = rt.decoded.as_ref().is_some_and(|d| d.info.path == path);
+                    let saved_view = same_image.then(|| (rt.zoom_override, rt.free_zoom));
+                    rt.original = Some(decoded.image.clone());
+                    rt.decoded = Some(decoded);
+                    rt.frame_index = 0;
+                    rt.detail_requested = false;
+                    rt.edited_since_load = false;
+                    rt.detail_generation = rt.detail_generation.wrapping_add(1);
+                    rt.reset_for_new_image();
+                    if let Some((mode, free)) = saved_view {
+                        rt.zoom_override = mode;
+                        rt.free_zoom = free;
+                    }
+                    if rt.slideshow_active {
+                        // 幻灯片始终按适应窗口展示，不受用户全局缩放模式影响。
+                        rt.zoom_override = Some(ZoomMode::FitWindow);
+                        rt.free_zoom = None;
+                    }
+                    rt.last_error = None;
+                    if let Some(size) = content_size {
+                        rt.apply_layout(
+                            Rect::new(0.0, 0.0, size.width, size.height),
+                            screen,
+                            backing,
+                        );
+                    }
+                    decode_done = true;
                 }
                 Ok(Payload::Detail {
                     path,
@@ -4203,11 +4229,16 @@ define_class!(
 
         #[unsafe(method(cancelOperation:))]
         fn cancel_operation(&self, _sender: Option<&AnyObject>) {
-            let (slideshow_active, crop_active) = {
+            let (slideshow_active, crop_active, crop_dragging) = {
                 let rt = self.ivars().runtime.borrow();
-                (rt.slideshow_active, rt.crop_active)
+                (rt.slideshow_active, rt.crop_active, rt.crop_drag.is_some())
             };
             if crop_active {
+                // 系统可能把被判定为「取消」的手势转发成 cancelOperation:；
+                // 正在拖动调节柄/平移时忽略，避免选区调整被意外中断。
+                if crop_dragging {
+                    return;
+                }
                 if let Some(delegate) = self
                     .window()
                     .and_then(|w| w.delegate())

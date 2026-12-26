@@ -213,6 +213,15 @@ impl Runtime {
         self.clear_hd();
     }
 
+    /// 模态裁剪会话期间，当前图片的后台主图解码结果是否必须延后落地。
+    ///
+    /// 落地解码会调用 `reset_for_new_image()` → `clear_crop_state()`，把正在调整的
+    /// 选区静默清掉并跳回预览界面；因此打开大图时在途的解码、以及目录变动触发的
+    /// 重新解码，都不能在裁剪期间回填。
+    pub fn crop_blocks_decode(&self, path: &Path) -> bool {
+        self.crop_active && self.collection.current_path().as_deref() == Some(path)
+    }
+
     /// 丢弃裁剪会话但保留编辑状态（切图、外部重载等场景）。
     pub fn clear_crop_state(&mut self) {
         self.crop_active = false;
@@ -1098,5 +1107,57 @@ mod tests {
         assert_eq!(rt.zoom_override, Some(ZoomMode::Free));
         assert_eq!(rt.free_zoom, Some(2.0));
         assert!(!rt.crop_view_modified);
+    }
+
+    fn runtime_with_two_images() -> (Runtime, PathBuf, PathBuf) {
+        let mut rt = laid_out_runtime(
+            Rect::new(0.0, 0.0, 400.0, 300.0),
+            Rect::new(40.0, 20.0, 320.0, 240.0),
+        );
+        let current = PathBuf::from("/tmp/picasa-test/a.jpg");
+        let other = PathBuf::from("/tmp/picasa-test/b.jpg");
+        let entry = |path: &Path| ImageEntry {
+            path: path.to_path_buf(),
+            extension: "jpg".to_owned(),
+            file_size: 0,
+            created: None,
+            modified: None,
+            taken: None,
+            color_tag: ColorTag::None,
+            finder_order: 0,
+            pixel_size: None,
+        };
+        rt.collection.entries = vec![entry(&current), entry(&other)];
+        rt.collection.index = 0;
+        (rt, current, other)
+    }
+
+    #[test]
+    fn crop_blocks_decode_defers_current_image_only_while_cropping() {
+        let (mut rt, current, other) = runtime_with_two_images();
+        assert!(!rt.crop_blocks_decode(&current));
+        rt.crop_active = true;
+        rt.crop_rect = Some(full_crop_rect((400.0, 300.0)));
+        // 正在调整选区时，当前图片的在途解码必须延后，别的图片的过期结果不算。
+        assert!(rt.crop_blocks_decode(&current));
+        assert!(!rt.crop_blocks_decode(&other));
+        // 这就是必须延后的原因：落地解码会清掉整个裁剪会话并跳回预览。
+        rt.reset_for_new_image();
+        assert!(!rt.crop_active);
+        assert!(rt.crop_rect.is_none());
+    }
+
+    #[test]
+    fn decode_can_install_after_crop_is_canceled() {
+        let (mut rt, current, _) = runtime_with_two_images();
+        rt.crop_active = true;
+        rt.crop_saved_view = Some((
+            Some(ZoomMode::FitWindow),
+            None,
+            Rect::new(40.0, 20.0, 320.0, 240.0),
+        ));
+        assert!(rt.crop_blocks_decode(&current));
+        let _ = rt.cancel_crop();
+        assert!(!rt.crop_blocks_decode(&current));
     }
 }
