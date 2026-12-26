@@ -16,7 +16,7 @@ use crate::config::Preferences;
 use crate::domain::cache::ImageCache;
 use crate::domain::collection::{Collection, Filter, ImageEntry};
 use crate::domain::edit::{
-    CropDrag, CropRect, EditState, compose_crop, full_crop_rect, is_full_crop,
+    CropDrag, CropRect, EditState, compose_crop, full_crop_rect, is_full_crop, snap_crop,
 };
 use crate::domain::image_info::ColorTag;
 use crate::domain::sort::SortKey;
@@ -279,15 +279,19 @@ impl Runtime {
             decoded.info.pixel_height as f64,
         );
         let mut applied = false;
-        if image_px.0 > 0.0 && image_px.1 > 0.0 && !is_full_crop(selection, image_px) {
-            let new_crop = compose_crop(self.edit.crop, selection, image_px);
-            let previous = self.edit.crop;
-            self.edit.crop = Some(new_crop);
-            if let Err(e) = self.apply_edit_to_decoded() {
-                self.edit.crop = previous;
-                return Err(e);
+        if image_px.0 > 0.0 && image_px.1 > 0.0 {
+            // 选区对齐到整像素后再与已有裁剪合成，保证每次应用的结果与界面选区逐像素一致。
+            let selection = snap_crop(selection, image_px);
+            if !is_full_crop(selection, image_px) {
+                let new_crop = compose_crop(self.edit.crop, selection, image_px);
+                let previous = self.edit.crop;
+                self.edit.crop = Some(new_crop);
+                if let Err(e) = self.apply_edit_to_decoded() {
+                    self.edit.crop = previous;
+                    return Err(e);
+                }
+                applied = true;
             }
-            applied = true;
         }
         self.clear_crop_state();
         self.set_zoom_override(ZoomMode::FitWindow, backing);

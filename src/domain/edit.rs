@@ -335,6 +335,22 @@ pub fn move_crop(rect: CropRect, delta: (f64, f64), image_px: (f64, f64)) -> Cro
     }
 }
 
+/// 将选区对齐到整像素（图片左上原点），至少保留 1px 并夹在图片范围内。
+pub fn snap_crop(rect: CropRect, image_px: (f64, f64)) -> CropRect {
+    let iw = image_px.0.max(1.0).round();
+    let ih = image_px.1.max(1.0).round();
+    let left = rect.x.round().clamp(0.0, iw - 1.0);
+    let top = rect.y.round().clamp(0.0, ih - 1.0);
+    let right = (rect.x + rect.width).round().clamp(left + 1.0, iw);
+    let bottom = (rect.y + rect.height).round().clamp(top + 1.0, ih);
+    CropRect {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    }
+}
+
 /// 将相对「当前显示图」的新选区合成为相对原图（旋转/翻转后）的裁剪矩形。
 /// `existing` 为当前编辑状态里已有的裁剪；新选区坐标以已裁剪后的显示图为基准。
 pub fn compose_crop(
@@ -544,5 +560,31 @@ mod tests {
         // 左边夹在图片左缘与最小宽度之间。
         let r = resize_crop(start, CropGrip::Left, (180.0, 0.0), img, min);
         assert_eq!((r.x, r.y, r.width, r.height), (110.0, 30.0, 10.0, 80.0));
+    }
+
+    #[test]
+    fn snap_crop_rounds_to_pixels_and_stays_inside() {
+        let img = (100.0, 80.0);
+        let r = snap_crop(
+            CropRect {
+                x: 10.4,
+                y: 20.6,
+                width: 29.4,
+                height: 40.3,
+            },
+            img,
+        );
+        assert_eq!((r.x, r.y, r.width, r.height), (10.0, 21.0, 30.0, 40.0));
+        // 边界：贴边裁剪仍至少保留 1px，且不越出图片。
+        let r = snap_crop(
+            CropRect {
+                x: 99.7,
+                y: 79.9,
+                width: 0.1,
+                height: 0.1,
+            },
+            img,
+        );
+        assert_eq!((r.x, r.y, r.width, r.height), (99.0, 79.0, 1.0, 1.0));
     }
 }

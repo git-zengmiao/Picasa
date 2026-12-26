@@ -1539,9 +1539,18 @@ pub fn apply_edit(
         }
     }
     if let Some(crop) = edit.crop {
+        // 编辑状态中的裁剪矩形以图片左上角为原点（与界面选区一致），
+        // 而 Core Image 坐标系原点在左下角，因此需要翻转 y 并按整像素对齐。
+        let ext = unsafe { ci.extent() };
+        let full_w = ext.size.width.max(1.0);
+        let full_h = ext.size.height.max(1.0);
+        let left = crop.x.round().clamp(0.0, full_w - 1.0);
+        let top = crop.y.round().clamp(0.0, full_h - 1.0);
+        let right = (crop.x + crop.width).round().clamp(left + 1.0, full_w);
+        let bottom = (crop.y + crop.height).round().clamp(top + 1.0, full_h);
         let rect = CGRect::new(
-            CGPoint::new(crop.x, crop.y),
-            CGSize::new(crop.width, crop.height),
+            CGPoint::new(ext.origin.x + left, ext.origin.y + (full_h - bottom)),
+            CGSize::new(right - left, bottom - top),
         );
         ci = unsafe { ci.imageByCroppingToRect(rect) };
     }
@@ -1907,5 +1916,140 @@ mod tests {
         assert!(dp <= DISPLAY_TIER_MAX_PIXELS + 40_000.0);
         assert!((detail as f64).powi(2) <= DETAIL_TIER_MAX_PIXELS + 40_000.0);
         assert!(detail > display);
+    }
+
+    #[test]
+    fn crop_uses_top_left_image_coordinates() {
+        use crate::domain::edit::{CropRect, EditState};
+        let space = CGColorSpace::new_device_rgb().expect("rgb");
+        // 2×2：左上红、右上绿、左下蓝、右下白。
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                2,
+                2,
+                8,
+                8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("ctx");
+        unsafe {
+            let paint = |x: f64, y: f64, r: f64, g: f64, b: f64| {
+                CGContext::set_rgb_fill_color(Some(&ctx), r, g, b, 1.0);
+                CGContext::fill_rect(
+                    Some(&ctx),
+                    CGRect::new(CGPoint::new(x, y), CGSize::new(1.0, 1.0)),
+                );
+            };
+            paint(0.0, 1.0, 1.0, 0.0, 0.0);
+            paint(1.0, 1.0, 0.0, 1.0, 0.0);
+            paint(0.0, 0.0, 0.0, 0.0, 1.0);
+            paint(1.0, 0.0, 1.0, 1.0, 1.0);
+        }
+        let img = unsafe { CGBitmapContextCreateImage(Some(&ctx)) }.expect("img");
+        let edit = EditState {
+            crop: Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+            ..Default::default()
+        };
+        let out = apply_edit(&img, &edit).expect("crop");
+        assert_eq!(image_size(&out), (1, 1));
+        let check = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                1,
+                1,
+                8,
+                4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("check");
+        unsafe {
+            CGContext::draw_image(
+                Some(&check),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
+                Some(&out),
+            );
+        }
+        let data =
+            unsafe { objc2_core_graphics::CGBitmapContextGetData(Some(&check)) } as *const u8;
+        let px = unsafe { std::slice::from_raw_parts(data, 4) };
+        assert!(
+            px[0] > 200 && px[1] < 40 && px[2] < 40,
+            "top-left crop should be red: {px:?}"
+        );
+
+        // 旋转后再裁剪：2×1 左红右蓝，向左旋转后蓝在上、红在下，裁上半应得到蓝色。
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                2,
+                1,
+                8,
+                8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("ctx");
+        unsafe {
+            CGContext::set_rgb_fill_color(Some(&ctx), 1.0, 0.0, 0.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
+            );
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 0.0, 1.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                CGRect::new(CGPoint::new(1.0, 0.0), CGSize::new(1.0, 1.0)),
+            );
+        }
+        let img = unsafe { CGBitmapContextCreateImage(Some(&ctx)) }.expect("img");
+        let mut edit = EditState {
+            crop: Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 1.0,
+                height: 1.0,
+            }),
+            ..Default::default()
+        };
+        edit.rotate_left();
+        let out = apply_edit(&img, &edit).expect("rotate+crop");
+        assert_eq!(image_size(&out), (1, 1));
+        let check = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                1,
+                1,
+                8,
+                4,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("check");
+        unsafe {
+            CGContext::draw_image(
+                Some(&check),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1.0, 1.0)),
+                Some(&out),
+            );
+        }
+        let data =
+            unsafe { objc2_core_graphics::CGBitmapContextGetData(Some(&check)) } as *const u8;
+        let px = unsafe { std::slice::from_raw_parts(data, 4) };
+        assert!(
+            px[0] < 40 && px[1] < 40 && px[2] > 200,
+            "top crop after rotate-left should be blue: {px:?}"
+        );
     }
 }
