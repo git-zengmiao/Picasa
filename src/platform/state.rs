@@ -207,6 +207,7 @@ impl Runtime {
     pub fn reset_for_new_image(&mut self) {
         self.zoom_override = None;
         self.free_zoom = None;
+        self.edited_since_load = false;
         self.lazy_edited_image = false;
         self.clear_crop_state();
         self.clear_hd();

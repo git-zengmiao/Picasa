@@ -46,12 +46,14 @@ pub enum Payload {
         generation: u64,
         image: SendImage,
     },
-    /// 后台把懒裁剪的编辑结果物化为独立全分辨率位图。
+    /// 后台把懒裁剪的编辑结果物化为独立全分辨率位图，并重建与之同源的显示代理。
     EditedImage {
         path: PathBuf,
         /// 请求时的编辑代数，用于丢弃再次编辑/切图后才返回的过期结果。
         generation: u64,
         image: SendImage,
+        /// 从物化后的全分辨率位图重采样的显示代理（与磁盘保存结果同源）。
+        display: SendImage,
     },
     /// 后台导出完成。
     Exported { path: PathBuf },
@@ -241,10 +243,12 @@ pub fn viewport_patch(
 pub fn materialize_edited(queue: &TaskQueue, path: PathBuf, generation: u64, image: SendImage) {
     spawn_batch(queue, move || {
         let materialized = crate::platform::imageio::materialize_image(&image.0);
+        let display = crate::platform::imageio::display_for_image(&materialized);
         vec![Ok(Payload::EditedImage {
             path,
             generation,
             image: SendImage(materialized),
+            display: SendImage(display),
         })]
     });
 }

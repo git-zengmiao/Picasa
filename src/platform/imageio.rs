@@ -2237,4 +2237,73 @@ mod tests {
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&dest);
     }
+
+    #[test]
+    fn materialized_crop_display_uses_full_resolution_pixels() {
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext,
+            CGImageAlphaInfo, CGInterpolationQuality,
+        };
+        let space = CGColorSpace::new_device_rgb().expect("rgb");
+        let ctx = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                4,
+                4,
+                8,
+                16,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("ctx");
+        unsafe {
+            // 左半绿色、右半蓝色。
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 1.0, 0.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(2.0, 4.0)),
+            );
+            CGContext::set_rgb_fill_color(Some(&ctx), 0.0, 0.0, 1.0, 1.0);
+            CGContext::fill_rect(
+                Some(&ctx),
+                CGRect::new(CGPoint::new(2.0, 0.0), CGSize::new(2.0, 4.0)),
+            );
+        }
+        let img = unsafe { CGBitmapContextCreateImage(Some(&ctx)) }.expect("img");
+        let cropped = crop_subimage(&img, 2.0, 1.0, 2.0, 2.0).expect("crop");
+        assert_eq!(image_size(&cropped), (2, 2));
+        // 物化与显示代理都必须来自裁剪出的 1:1 原图像素，而不是旧的降采样代理。
+        let materialized = materialize_image(&cropped);
+        assert_eq!(image_size(&materialized), (2, 2));
+        let display = display_for_image(&materialized);
+        assert_eq!(image_size(&display), (2, 2));
+        let check = unsafe {
+            CGBitmapContextCreate(
+                std::ptr::null_mut(),
+                2,
+                2,
+                8,
+                8,
+                Some(&space),
+                CGImageAlphaInfo::PremultipliedLast.0,
+            )
+        }
+        .expect("check");
+        unsafe {
+            CGContext::set_interpolation_quality(Some(&check), CGInterpolationQuality::None);
+            CGContext::draw_image(
+                Some(&check),
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(2.0, 2.0)),
+                Some(&display),
+            );
+        }
+        let data =
+            unsafe { objc2_core_graphics::CGBitmapContextGetData(Some(&check)) } as *const u8;
+        let px = unsafe { std::slice::from_raw_parts(data, 16) };
+        assert!(
+            px[0] < 40 && px[2] > 200,
+            "display must be built from the cropped blue pixels: {px:?}"
+        );
+    }
 }

@@ -243,7 +243,6 @@ define_class!(
             }
         }
 
-
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             self.ivars().runtime.borrow().force_save_prefs();
@@ -320,6 +319,7 @@ define_class!(
     }
 
     impl PicasaAppDelegate {
+
 
         #[unsafe(method(menuAction:))]
         fn menu_action(&self, sender: &AnyObject) {
@@ -490,8 +490,12 @@ define_class!(
                     rt.last_error = Some("此文件夹中没有可显示的图片".into());
                 }
             }
+            let edited = rt.edited_since_load;
             drop(rt);
-            self.request_decode();
+            // 编辑结果尚未写盘：目录刷新只更新文件集合，不用磁盘原图覆盖内存预览。
+            if !edited {
+                self.request_decode();
+            }
             self.redraw();
             self.refresh_overlays();
         }
@@ -1593,6 +1597,7 @@ impl PicasaAppDelegate {
         let mut decode_done = false;
         let mut detail_done = false;
         let mut hd_done = false;
+        let mut edited_done = false;
         let screen = self.screen_rect();
         let backing = self.current_backing();
         for result in results {
@@ -1613,6 +1618,13 @@ impl PicasaAppDelegate {
                     let decoded = (*decoded).0;
                     let mut rt = self.ivars().runtime.borrow_mut();
                     if rt.collection.current_path().as_deref() == Some(path.as_path()) {
+                        // 编辑结果只在内存里、尚未写盘时，目录变化等原因触发的重新解码
+                        // 不能用磁盘原图覆盖掉裁剪预览；翻到别的文件时路径不同，正常回填。
+                        let edited_current = rt.edited_since_load
+                            && rt.decoded.as_ref().is_some_and(|d| d.info.path == path);
+                        if edited_current {
+                            continue;
+                        }
                         rt.original = Some(decoded.image.clone());
                         rt.decoded = Some(decoded);
                         rt.frame_index = 0;
@@ -1706,14 +1718,25 @@ impl PicasaAppDelegate {
                     path,
                     generation,
                     image,
+                    display,
                 }) => {
                     let mut rt = self.ivars().runtime.borrow_mut();
                     if rt.detail_generation == generation
                         && rt.collection.current_path().as_deref() == Some(path.as_path())
                         && let Some(decoded) = rt.decoded.as_mut()
                     {
+                        // 物化后的全分辨率位图与显示代理都来自同一张裁剪结果，
+                        // 预览不再停留在「旧显示代理的裁剪」，而是与导出内容逐像素同源。
                         decoded.image = image.0;
+                        decoded.display = display.0;
+                        decoded.detail = None;
+                        decoded.detail_px = imageio::detail_proxy_max_pixel(
+                            decoded.info.pixel_width as usize,
+                            decoded.info.pixel_height as usize,
+                        );
+                        rt.detail_requested = false;
                         rt.lazy_edited_image = false;
+                        edited_done = true;
                     }
                 }
                 Ok(Payload::Exported { path }) => {
@@ -1755,6 +1778,12 @@ impl PicasaAppDelegate {
             self.refresh_overlays();
         } else if detail_done || hd_done {
             self.redraw();
+        }
+        if edited_done {
+            // 显示代理升级后重新评估细节代理与 1:1 视口补丁的需求。
+            self.redraw();
+            self.maybe_request_detail();
+            self.maybe_request_hd();
         }
         if decode_done && self.ivars().runtime.borrow().slideshow_active {
             self.prefetch_slideshow_next();
