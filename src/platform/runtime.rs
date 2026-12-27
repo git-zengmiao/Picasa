@@ -1310,7 +1310,13 @@ impl PicasaAppDelegate {
             width: content_size.width,
             height: content_size.height,
         };
-        let mut rt = self.ivars().runtime.borrow_mut();
+        // AppKit 的 `windowDidMove:` / `windowDidResize:` 是同步通知，可能落在
+        // 主线程仍持有 runtime 借用的调用栈里（例如拖拽移动窗口）。此处用
+        // try_borrow_mut 兜底：宁可跳过一次几何保存（后续窗口事件会补写），
+        // 也不能让 RefCell 重入 panic 穿过 FFI 触发 abort。
+        let Ok(mut rt) = self.ivars().runtime.try_borrow_mut() else {
+            return;
+        };
         if rt.prefs.window_geometry != Some(geometry) {
             rt.prefs.window_geometry = Some(geometry);
             rt.save_prefs();
@@ -5363,6 +5369,7 @@ define_class!(
             let lx = loc.x - rt.canvas_left;
             if rt.crop_active {
                 rt.drag_start = None;
+                rt.drag_window_origin = None;
                 rt.drag_pan_image = false;
                 rt.drag_moved = false;
                 rt.drag_distance = 0.0;
@@ -5442,6 +5449,12 @@ define_class!(
                 && ly <= img.y + img.height;
             rt.drag_pan_image = inside_image && rt.prefs.drag_action != DragAction::CopyImage;
             rt.drag_start = Some((lx, loc.y));
+            // 记住窗口原点相对鼠标屏幕坐标的偏移，拖动时用屏幕绝对坐标定位窗口。
+            rt.drag_window_origin = self.window().map(|w| {
+                let f = w.frame();
+                let mouse = NSEvent::mouseLocation();
+                (f.origin.x - mouse.x, f.origin.y - mouse.y)
+            });
             rt.drag_moved = false;
             rt.drag_distance = 0.0;
             // 左键长按放大到原图：仅单击、落在图片内时启动一次性计时器。
@@ -5475,6 +5488,7 @@ define_class!(
                 }
                 // 双击动作已在按下时处理，抬起时不再作为单击切换界面。
                 rt.drag_start = None;
+                rt.drag_window_origin = None;
                 rt.drag_pan_image = false;
                 rt.drag_moved = false;
                 drop(rt);
@@ -5607,6 +5621,7 @@ define_class!(
             {
                 let frame = rt.layout.image;
                 rt.drag_start = None;
+                rt.drag_window_origin = None;
                 drop(rt);
                 self.start_file_drag(&path, frame, event);
                 return;
@@ -5617,13 +5632,23 @@ define_class!(
                 self.pan_viewport(dx, -dy);
                 return;
             }
-            if rt.prefs.drag_action == DragAction::MoveWindow
+            let move_window = rt.prefs.drag_action == DragAction::MoveWindow;
+            let grab_offset = rt.drag_window_origin;
+            // `setFrameOrigin` 会同步回调 `windowDidMove:`，后者经
+            // `save_window_geometry` 需要 `runtime.borrow_mut()`。必须先释放当前
+            // 借用再移动窗口，否则 RefCell 重入 panic 穿过 FFI 直接 abort（闪退）。
+            drop(rt);
+            if move_window
+                && let Some((gx, gy)) = grab_offset
                 && let Some(win) = self.window()
             {
-                let frame = win.frame();
-                win.setFrameOrigin(NSPoint::new(frame.origin.x + dx, frame.origin.y - dy));
+                // 用鼠标屏幕坐标直接锚定窗口原点（原点 = 鼠标 + 按下时的抓取偏移）。
+                // 不能累加事件相对窗口的坐标增量：窗口一移动，同一鼠标位置对应的
+                // 窗口坐标立即反向变化，形成正反馈——y 轴放量冲向屏幕底部，x 轴
+                // 左右振荡。
+                let mouse = NSEvent::mouseLocation();
+                win.setFrameOrigin(NSPoint::new(mouse.x + gx, mouse.y + gy));
             }
-            drop(rt);
             self.notify_hints();
         }
 
@@ -5637,6 +5662,7 @@ define_class!(
                 && !rt.crop_active
                 && !was_long_press;
             rt.drag_start = None;
+            rt.drag_window_origin = None;
             rt.drag_pan_image = false;
             rt.drag_moved = false;
             rt.drag_distance = 0.0;
