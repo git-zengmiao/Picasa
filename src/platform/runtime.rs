@@ -5283,6 +5283,10 @@ define_class!(
                     }
                     _ => {}
                 }
+                // zoom_by / set_zoom_override 只改布局，notify_viewport_changed
+                // 仅负责后台细节解码；必须显式标脏画布，否则要等下一次系统绘制
+                // （如右键菜单收起）才能看到放大/恢复的结果。
+                self.setNeedsDisplay(true);
                 self.notify_viewport_changed();
                 self.notify_hints();
             }
