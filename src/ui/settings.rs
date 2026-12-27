@@ -333,6 +333,9 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         )
     };
     unsafe { win.setReleasedWhenClosed(false) };
+    // 偏好窗口不参与 macOS 窗口恢复：否则崩溃/退出后重启会直接弹出偏好设置，
+    // 看起来像「设置没生效」且掩盖了真正的看图主窗口。
+    win.setRestorable(false);
     win.setTitle(&NSString::from_str(loc(
         "Picasa 偏好设置",
         "Picasa 偏好設定",

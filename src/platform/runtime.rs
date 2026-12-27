@@ -13,15 +13,16 @@ use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
-    NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlStateValueOn,
-    NSCursor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
-    NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSFloatingWindowLevel,
-    NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenu,
-    NSMenuItem, NSPanel, NSPasteboardItem, NSPasteboardTypeFileURL, NSPopUpButton, NSScreen,
-    NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-    NSViewBoundsDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
-    NSWindowStyleMask,
+    NSApplication, NSApplicationActivationOptions, NSApplicationActivationPolicy,
+    NSApplicationDelegate, NSAutoresizingMaskOptions, NSBackingStoreType, NSButton,
+    NSCellImagePosition, NSColor, NSControl, NSControlStateValueOn, NSCursor, NSDragOperation,
+    NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource, NSEvent,
+    NSEventModifierFlags, NSEventPhase, NSFloatingWindowLevel, NSFontWeightSemibold,
+    NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem, NSPanel,
+    NSPasteboardItem, NSPasteboardTypeFileURL, NSPopUpButton, NSRunningApplication, NSScreen,
+    NSScrollView, NSSlider, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSTextField,
+    NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewBoundsDidChangeNotification, NSWindow,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
@@ -44,7 +45,7 @@ use crate::domain::sort::SortKey;
 use crate::domain::zoom::{Rect, ZoomMode};
 use crate::error::PicasaError;
 use crate::platform::async_tasks::{self, Payload, TaskQueue};
-use crate::platform::menu::{Command, context_menu, setup_main_menu};
+use crate::platform::menu::{Command, context_menu, setup_main_menu, status_bar_menu};
 use crate::platform::state::{Runtime, SharedRuntime, ViewportPatch};
 use crate::platform::{clipboard, dialog, fs, hotkey, imageio, security, vision};
 use crate::ui::about::{build_about_window, build_shortcuts_window};
@@ -74,6 +75,16 @@ static LAUNCH_PIN: OnceLock<bool> = OnceLock::new();
 /// 应用图标（256px PNG），用于直接运行二进制（非 .app 包）时 Dock 也有正确图标；
 /// 打包为 .app 时由 Info.plist + AppIcon.icns 提供全尺寸图标。
 static APP_ICON_PNG: &[u8] = include_bytes!("../../assets/AppIcon_256.png");
+
+/// 「隐藏程序坞图标」偏好对应的 AppKit 激活策略。
+/// 单独抽出纯函数，便于在不启动 AppKit 的情况下验证映射。
+fn activation_policy_for(hide_dock_icon: bool) -> NSApplicationActivationPolicy {
+    if hide_dock_icon {
+        NSApplicationActivationPolicy::Accessory
+    } else {
+        NSApplicationActivationPolicy::Regular
+    }
+}
 
 /// 视口高清补丁允许的最大像素数（约 112MB）；超过时缩小缓冲 padding。
 const PATCH_MAX_PIXELS: u64 = 28_000_000;
@@ -127,6 +138,8 @@ struct AppDelegateIvars {
     slideshow: RefCell<SlideshowTimer>,
     fs_timer: RefCell<Option<Retained<NSTimer>>>,
     auxiliary_windows: RefCell<Vec<Retained<NSWindow>>>,
+    /// 隐藏 Dock 图标时的菜单栏状态项：保证用户仍能打开偏好设置把开关改回来。
+    status_item: RefCell<Option<Retained<NSStatusItem>>>,
     /// 后台任务结果队列（解码 / 缩略图 / Vision）。
     tasks: TaskQueue,
     /// 主线程缩略图缓存，键为 (路径, 像素边长)。
@@ -257,12 +270,7 @@ define_class!(
                 .unwrap()
                 .downcast::<NSApplication>()
                 .unwrap();
-            let hide_dock = self.ivars().runtime.borrow().prefs.hide_dock_icon;
-            app.setActivationPolicy(if hide_dock {
-                NSApplicationActivationPolicy::Accessory
-            } else {
-                NSApplicationActivationPolicy::Regular
-            });
+            self.sync_status_item();
             self.apply_theme();
             imageio::set_hdr_mode(self.ivars().runtime.borrow().prefs.hdr_mode);
             self.apply_global_hotkey();
@@ -486,6 +494,18 @@ define_class!(
         #[unsafe(method(settingChanged:))]
         fn setting_changed(&self, sender: &AnyObject) {
             self.menu_action(objc2::sel!(menuAction:), sender);
+        }
+
+        /// 延迟生效的激活策略切换（由 0s 定时器在下一次 runloop 触发）。
+        #[unsafe(method(applyDockIconPreference:))]
+        fn apply_dock_icon_preference_action(&self, _timer: &AnyObject) {
+            self.apply_dock_icon_preference();
+        }
+
+        /// 策略切换完成后重新夺回前台（见 `reclaim_frontmost`）。
+        #[unsafe(method(reclaimFrontmost:))]
+        fn reclaim_frontmost_action(&self, _timer: &AnyObject) {
+            self.reclaim_frontmost();
         }
 
         #[unsafe(method(slideshowTick:))]
@@ -782,6 +802,7 @@ impl PicasaAppDelegate {
             slideshow: RefCell::new(SlideshowTimer::new()),
             fs_timer: RefCell::new(None),
             auxiliary_windows: RefCell::new(Vec::new()),
+            status_item: RefCell::new(None),
             tasks: async_tasks::new_queue(),
             thumb_cache: RefCell::new(ThumbCache::new()),
             pending_thumbs: RefCell::new(Vec::new()),
@@ -2785,6 +2806,110 @@ impl PicasaAppDelegate {
         self.ivars().runtime.borrow().prefs.language
     }
 
+    /// 把「隐藏程序坞图标」偏好排到下一次 runloop 再应用。
+    /// 切换激活策略会让 AppKit 拆除菜单栏、Dock 图块并派发 deactivate / window
+    /// / bounds 通知，直接在控件的 action 调用栈里调用既可能触发 AppKit 自身
+    /// 的重入，也可能让定时器回调撞上尚未释放的 `runtime.borrow_mut()`。
+    fn schedule_dock_icon_policy(&self) {
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.0,
+                self,
+                objc2::sel!(applyDockIconPreference:),
+                None,
+                false,
+            );
+        }
+    }
+
+    /// 按当前偏好设置应用激活策略；仅在策略确实不同时调用 AppKit。
+    /// 调用方必须保证未持有 `runtime` 借用（见 `schedule_dock_icon_policy`）。
+    fn apply_dock_icon_preference(&self) {
+        let hide = self.ivars().runtime.borrow().prefs.hide_dock_icon;
+        let desired = activation_policy_for(hide);
+        let app = NSApplication::sharedApplication(self.mtm());
+        let changed = app.activationPolicy() != desired;
+        if changed && !app.setActivationPolicy(desired) {
+            self.show_error(self.ui_text(
+                "切换程序坞图标失败，请重新启动应用使该设置生效",
+                "切換 Dock 圖示失敗，請重新啟動程式使此設定生效",
+                "Could not change the Dock icon setting; restart the app to apply it",
+            ));
+        }
+        // Accessory 没有菜单栏也没有 Dock 图标，必须同步状态栏入口，
+        // 否则用户无法再打开偏好设置把开关改回来。
+        self.sync_status_item();
+        if changed {
+            // 切换策略会让 AppKit 同步/异步派发 applicationDidResignActive，
+            // 把窗口推到别的 app 后面（用户感知为「闪退」）。策略稳定后重新激活。
+            self.schedule_reclaim_frontmost();
+        }
+    }
+
+    /// 策略切换后的下一次 runloop 再激活，避开 AppKit 自身的 deactivate 派发。
+    fn schedule_reclaim_frontmost(&self) {
+        unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                0.05,
+                self,
+                objc2::sel!(reclaimFrontmost:),
+                None,
+                false,
+            );
+        }
+    }
+
+    /// 把应用的全部窗口带回前台。accessory 应用可以被程序化激活，但不会
+    /// 拥有系统菜单栏（ownsMenuBar 恒为 false），菜单由状态栏入口承载。
+    fn reclaim_frontmost(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+        #[allow(deprecated)]
+        let options = NSApplicationActivationOptions::ActivateAllWindows
+            | NSApplicationActivationOptions::ActivateIgnoringOtherApps;
+        NSRunningApplication::currentApplication().activateWithOptions(options);
+    }
+
+    /// 隐藏 Dock 图标时创建菜单栏状态项，恢复时移除。
+    /// 状态项菜单复用 `menuAction:` 分派，与原有命令 tag 一致。
+    fn sync_status_item(&self) {
+        let hide = self.ivars().runtime.borrow().prefs.hide_dock_icon;
+        let mut slot = self.ivars().status_item.borrow_mut();
+        if !hide {
+            if let Some(item) = slot.take() {
+                NSStatusBar::systemStatusBar().removeStatusItem(&item);
+            }
+            return;
+        }
+        if slot.is_some() {
+            return;
+        }
+        let mtm = self.mtm();
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+        if let Some(button) = item.button(mtm) {
+            let icon_data = unsafe {
+                NSData::initWithBytes_length(
+                    NSData::alloc(),
+                    APP_ICON_PNG.as_ptr().cast(),
+                    APP_ICON_PNG.len(),
+                )
+            };
+            if let Some(image) = NSImage::initWithData(NSImage::alloc(), &icon_data) {
+                image.setSize(NSSize::new(18.0, 18.0));
+                image.setTemplate(true);
+                button.setImage(Some(&image));
+            } else {
+                button.setTitle(&NSString::from_str("P"));
+            }
+            button.setToolTip(Some(&NSString::from_str("Picasa")));
+        }
+        // 系统菜单栏在 accessory 策略下不会出现，状态项菜单承载完整命令集。
+        let menu = status_bar_menu(self, self.language());
+        item.setMenu(Some(&menu));
+        *slot = Some(item);
+    }
+
     fn ui_text(&self, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
         match self.ivars().runtime.borrow().prefs.language {
             Language::SimplifiedChinese => zh,
@@ -4018,8 +4143,10 @@ impl PicasaAppDelegate {
                 .downcast_ref::<NSTextField>()
                 .map(|f| f.stringValue().to_string())
         };
-        // 错误弹框必须放到 runtime 借用释放之后，否则模态事件循环重入会 panic。
+        // 错误弹框与激活策略切换必须放到 runtime 借用释放之后，否则
+        // AppKit 重入/模态事件循环会撞上 RefCell 的独占借用而 panic。
         let mut invalid_hotkey = false;
+        let mut dock_policy_changed = false;
         {
             let mut rt = self.ivars().runtime.borrow_mut();
             match control {
@@ -4225,11 +4352,10 @@ impl PicasaAppDelegate {
                 SettingControl::HideDockIcon => {
                     if let Some(v) = checkbox() {
                         rt.prefs.hide_dock_icon = v;
-                        NSApplication::sharedApplication(self.mtm()).setActivationPolicy(if v {
-                            NSApplicationActivationPolicy::Accessory
-                        } else {
-                            NSApplicationActivationPolicy::Regular
-                        });
+                        // 立即落盘：即使后续 AppKit 策略切换失败，重启时
+                        // `applicationDidFinishLaunching` 仍会按此偏好生效。
+                        rt.force_save_prefs();
+                        dock_policy_changed = true;
                     }
                 }
                 SettingControl::QuitOnLastClose => {
@@ -4354,6 +4480,9 @@ impl PicasaAppDelegate {
                 rt.apply_layout(content_rect, screen, backing);
             }
             rt.save_prefs();
+        }
+        if dock_policy_changed {
+            self.schedule_dock_icon_policy();
         }
         if invalid_hotkey {
             self.show_error(self.ui_text(
@@ -6104,12 +6233,32 @@ pub fn run(args: Vec<String>, pin: bool) -> anyhow::Result<()> {
     let _ = LAUNCH_PIN.set(pin);
     let mtm = MainThreadMarker::new().ok_or_else(|| anyhow::anyhow!("必须在主线程启动"))?;
     let config_path = Preferences::default_path()?;
+    // 从 Finder 启动时 stderr 不进终端，panic 会变成一次「无声闪退」。
+    // 落一份 panic.log，便于下次直接定位而不必猜测崩溃原因。
+    let panic_log = config_path.with_file_name("panic.log");
+    std::panic::set_hook(Box::new(move |info| {
+        use std::io::Write;
+        let msg = format!("{info}");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&panic_log)
+        {
+            let _ = writeln!(f, "{msg}");
+        }
+        eprintln!("{msg}");
+    }));
     let prefs = Preferences::load(&config_path)?;
     let runtime = Runtime::new(prefs, config_path);
     let shared = std::rc::Rc::new(std::cell::RefCell::new(runtime));
     let app = NSApplication::sharedApplication(mtm);
     let delegate = PicasaAppDelegate::new(mtm, shared);
     app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
+    // Dock 磁贴由 Launch Services 在进程启动时决定，必须在进入 runloop、
+    // 创建任何窗口之前就确定策略；放到 applicationDidFinishLaunching: 太晚，
+    // macOS 27 上会出现 Dock 图标闪现或残留（Apple DTS thread/735682）。
+    let hide = delegate.ivars().runtime.borrow().prefs.hide_dock_icon;
+    app.setActivationPolicy(activation_policy_for(hide));
     app.run();
     Ok(())
 }
@@ -6130,6 +6279,18 @@ mod tests {
         assert_eq!(key_name("", 121), "PageDown");
         assert_eq!(key_name("\u{1b}", 53), "Esc");
         assert_eq!(key_name("g", 5), "g");
+    }
+
+    #[test]
+    fn dock_icon_preference_maps_to_activation_policy() {
+        assert_eq!(
+            activation_policy_for(true),
+            NSApplicationActivationPolicy::Accessory
+        );
+        assert_eq!(
+            activation_policy_for(false),
+            NSApplicationActivationPolicy::Regular
+        );
     }
 
     #[test]

@@ -8,7 +8,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSString};
 
-use crate::config::Preferences;
+use crate::config::{Language, Preferences};
 use crate::ui::info_panel::{colored_symbol, tag_color};
 
 /// 菜单命令，通过 NSMenuItem.tag 传递。
@@ -265,10 +265,40 @@ fn submenu(title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenuItem> 
     parent_item(title, &menu)
 }
 
-/// 构建完整主菜单。
+/// 安装完整主菜单。
 pub fn setup_main_menu(target: &AnyObject) {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
+    unsafe { app.setMainMenu(Some(&build_main_menu(target))) };
+}
+
+/// 状态栏图标的下拉菜单：完整主菜单 + 顶部常用项。
+///
+/// macOS 不允许「没有 Dock 图标却拥有系统菜单栏」（Apple 开发者论坛
+/// thread/10413、NSApplicationActivationPolicyAccessory 文档），因此隐藏 Dock
+/// 图标后主菜单虽仍存在却不会显示。这里把同一份菜单挂到状态项上作为替代入口。
+pub fn status_bar_menu(target: &AnyObject, lang: Language) -> Retained<NSMenu> {
+    let mtm = MainThreadMarker::new().unwrap();
+    let menu = build_main_menu(target);
+    // 顶层快捷项跟随偏好语言；分组子菜单与主菜单共用同一套文案。
+    let (quick, quit_title) = match lang {
+        Language::SimplifiedChinese => (["打开图片…", "打开文件夹…", "偏好设置…"], "退出"),
+        Language::TraditionalChinese => (["開啟圖片…", "開啟資料夾…", "偏好設定…"], "結束"),
+        Language::English => (["Open Image…", "Open Folder…", "Preferences…"], "Quit"),
+    };
+    let cmds = [Command::OpenFile, Command::OpenFolder, Command::Settings];
+    for (i, (title, cmd)) in quick.iter().zip(cmds).enumerate() {
+        menu.insertItem_atIndex(&item(title, cmd, "", target), i as isize);
+    }
+    menu.insertItem_atIndex(&separator(mtm), quick.len() as isize);
+    menu.addItem(&separator(mtm));
+    menu.addItem(&item(quit_title, Command::Quit, "", target));
+    menu
+}
+
+/// 构建完整主菜单（不安装到应用）。
+fn build_main_menu(target: &AnyObject) -> Retained<NSMenu> {
+    let mtm = MainThreadMarker::new().unwrap();
     let main = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Picasa"));
 
     // 应用菜单
@@ -387,7 +417,7 @@ pub fn setup_main_menu(target: &AnyObject) {
     help.addItem(&item("快捷键列表", Command::ShowShortcuts, "k", target));
     main.addItem(&parent_item("帮助", &help));
 
-    unsafe { app.setMainMenu(Some(&main)) };
+    main
 }
 
 /// 图片右键菜单。
