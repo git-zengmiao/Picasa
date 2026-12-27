@@ -120,6 +120,8 @@ pub struct Runtime {
     pub patch_failed: bool,
     /// 高清资源代数：切图/编辑后递增，用于丢弃过期的后台结果。
     pub hd_generation: u64,
+    /// 当前集合是否已为全部条目补读过系统标签（按需加载，见 `ensure_color_tags`）。
+    pub tags_loaded: bool,
 }
 
 pub type SharedRuntime = Rc<RefCell<Runtime>>;
@@ -189,6 +191,7 @@ impl Runtime {
             patch_requested: false,
             patch_failed: false,
             hd_generation: 0,
+            tags_loaded: false,
         }
     }
 
@@ -312,10 +315,72 @@ impl Runtime {
         Ok(applied)
     }
 
+    /// 只在排序/筛选真正依赖标签时，才为整个集合补读系统标签。
+    ///
+    /// 实测 `read_color_tag` 约 58µs/文件（`NSURL resourceValuesForKeys`）；穿透子文件夹
+    /// 后动辄数万张图，普通按名称/日期浏览不需要为此阻塞主线程。标签由解码结果
+    /// 回填当前项（`sync_current_tag_from_decoded`），所以面板与「点击已选标签取消」
+    /// 仍然准确。
+    /// 返回本次是否真的补读了标签（调用方据此决定是否重排）。
+    pub fn ensure_color_tags(&mut self) -> bool {
+        if self.tags_loaded {
+            return false;
+        }
+        let needs_tags = self.collection.filter.color_tag.is_some()
+            || self.collection.filter.untagged_only
+            || self.collection.sort_key == SortKey::ColorTag;
+        if !needs_tags {
+            return false;
+        }
+        for entry in &mut self.collection.entries {
+            entry.color_tag = imageio::read_color_tag(&entry.path);
+        }
+        self.tags_loaded = true;
+        true
+    }
+
+    /// 重建集合：标签必须在 `from_entries` 之前补读，因为构造时的 `retain` 会用标签
+    /// 做筛选，事后再补就已经被过滤空了。
+    pub fn rebuild_collection(&mut self, folder: Option<PathBuf>, mut entries: Vec<ImageEntry>) {
+        let filter = self.filter_from_prefs();
+        let needs_tags = filter.color_tag.is_some()
+            || filter.untagged_only
+            || self.prefs.sort_key == SortKey::ColorTag;
+        if needs_tags {
+            for entry in &mut entries {
+                entry.color_tag = imageio::read_color_tag(&entry.path);
+            }
+        }
+        self.tags_loaded = needs_tags;
+        self.collection = Collection::from_entries(
+            folder,
+            entries,
+            self.prefs.sort_key,
+            self.prefs.sort_ascending,
+            self.prefs.loop_browsing,
+            filter,
+        );
+    }
+
+    /// 后台解码结果里带有真实系统标签，回填到当前集合项（O(1)）。
+    pub fn sync_current_tag_from_decoded(&mut self) {
+        let Some(decoded) = self.decoded.as_ref() else {
+            return;
+        };
+        let tag = decoded.info.color_tag;
+        let path = decoded.info.path.clone();
+        if let Some(entry) = self.collection.entries.get_mut(self.collection.index)
+            && entry.path == path
+        {
+            entry.color_tag = tag;
+        }
+    }
+
     /// 把偏好中的格式/标签过滤同步到当前集合并重新排序过滤。
     /// 当前图被过滤掉时 `Collection::apply_sort_and_filter` 会自动选到新的当前图。
     pub fn apply_filter_from_prefs(&mut self) {
         self.collection.filter = self.filter_from_prefs();
+        self.ensure_color_tags();
         self.collection.apply_sort_and_filter();
         self.needs_redraw = true;
     }
@@ -330,6 +395,9 @@ impl Runtime {
     }
 
     /// 扫描目录生成图片集合；`recursive` 控制是否穿透子文件夹。
+    ///
+    /// 每文件只做一次 `metadata`（尺寸/时间），目录判定用 readdir 自带的 `file_type`
+    /// 而非再发一次 stat；系统标签不在扫描时逐文件读取，见 `ensure_color_tags`。
     pub fn scan_folder(&self, folder: &Path) -> Vec<ImageEntry> {
         let mut entries = Vec::new();
         let mut order = 0u32;
@@ -338,11 +406,16 @@ impl Runtime {
             let Ok(read_dir) = std::fs::read_dir(&dir) else {
                 continue;
             };
-            let mut children: Vec<PathBuf> =
-                read_dir.filter_map(|e| e.ok().map(|e| e.path())).collect();
-            children.sort();
-            for path in children {
-                if path.is_dir() {
+            let mut children: Vec<(PathBuf, std::fs::FileType)> = read_dir
+                .filter_map(|e| {
+                    let e = e.ok()?;
+                    Some((e.path(), e.file_type().ok()?))
+                })
+                .collect();
+            children.sort_by(|a, b| a.0.cmp(&b.0));
+            for (path, kind) in children {
+                // 保持与旧版 path.is_dir() 一致：符号链接指向目录时仍然穿透。
+                if kind.is_dir() || (kind.is_symlink() && path.is_dir()) {
                     if self.prefs.recursive_subfolders {
                         stack.push(path);
                     }
@@ -366,7 +439,6 @@ impl Runtime {
                     .extension()
                     .map(|e| e.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let color_tag = imageio::read_color_tag(&path);
                 order += 1;
                 entries.push(ImageEntry {
                     path,
@@ -375,7 +447,7 @@ impl Runtime {
                     created,
                     modified,
                     taken: None,
-                    color_tag,
+                    color_tag: ColorTag::None,
                     finder_order: order,
                     pixel_size: None,
                 });
@@ -404,14 +476,7 @@ impl Runtime {
             Some(dir) => self.scan_folder(dir),
             None => Vec::new(),
         };
-        self.collection = Collection::from_entries(
-            folder.clone(),
-            entries,
-            self.prefs.sort_key,
-            self.prefs.sort_ascending,
-            self.prefs.loop_browsing,
-            self.filter_from_prefs(),
-        );
+        self.rebuild_collection(folder.clone(), entries);
         if let Some(dir) = folder {
             self.prefs.push_recent_folder(dir.to_string_lossy());
         }
@@ -449,14 +514,7 @@ impl Runtime {
     /// 文件夹浏览始终从第一张可显示图片开始，并清除上一文件夹的解码结果。
     pub fn open_folder(&mut self, folder: &Path) {
         let entries = self.scan_folder(folder);
-        self.collection = Collection::from_entries(
-            Some(folder.to_path_buf()),
-            entries,
-            self.prefs.sort_key,
-            self.prefs.sort_ascending,
-            self.prefs.loop_browsing,
-            self.filter_from_prefs(),
-        );
+        self.rebuild_collection(Some(folder.to_path_buf()), entries);
         self.collection.index = 0;
         self.edit = EditState::default();
         self.frame_index = 0;
@@ -493,6 +551,7 @@ impl Runtime {
         let decoded = imageio::load_image(&path)?;
         self.original = Some(decoded.image.clone());
         self.decoded = Some(decoded);
+        self.sync_current_tag_from_decoded();
         self.frame_index = 0;
         self.detail_requested = false;
         self.edited_since_load = false;
@@ -506,6 +565,7 @@ impl Runtime {
     pub fn replace_decoded_keep_view(&mut self, decoded: imageio::DecodedImage) {
         self.original = Some(decoded.image.clone());
         self.decoded = Some(decoded);
+        self.sync_current_tag_from_decoded();
         self.detail_requested = false;
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.clear_hd();
@@ -631,14 +691,7 @@ impl Runtime {
         let folder = self.collection.folder.clone();
         if let Some(dir) = folder.as_deref() {
             let entries = self.scan_folder(dir);
-            self.collection = Collection::from_entries(
-                folder,
-                entries,
-                self.prefs.sort_key,
-                self.prefs.sort_ascending,
-                self.prefs.loop_browsing,
-                self.filter_from_prefs(),
-            );
+            self.rebuild_collection(folder, entries);
         } else {
             self.collection.remove_current();
         }
@@ -904,24 +957,28 @@ impl Runtime {
         self.prefs.sort_ascending = ascending;
         self.collection.sort_key = key;
         self.collection.ascending = ascending;
+        self.ensure_color_tags();
         self.collection.apply_sort_and_filter();
         self.needs_redraw = true;
     }
 
     pub fn set_filter(&mut self, filter: Filter) {
         self.collection.filter = filter;
+        self.ensure_color_tags();
         self.collection.apply_sort_and_filter();
         self.needs_redraw = true;
     }
 
     pub fn preload_neighbors(&mut self) {
-        let paths: Vec<PathBuf> = self
-            .collection
-            .entries
+        // 只克隆当前索引附近的路径，避免大集合下预加载先复制整份清单。
+        let index = self.collection.index;
+        let start = index.saturating_sub(2);
+        let end = (index + 3).min(self.collection.entries.len());
+        let paths: Vec<PathBuf> = self.collection.entries[start..end]
             .iter()
             .map(|e| e.path.clone())
             .collect();
-        let targets = self.cache.preload_targets(&paths, self.collection.index, 2);
+        let targets = self.cache.preload_targets(&paths, 0, paths.len());
         for target in targets {
             if let Ok(decoded) = imageio::load_image(&target) {
                 self.cache.insert(

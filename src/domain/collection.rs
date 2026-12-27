@@ -119,7 +119,8 @@ impl Collection {
                 {
                     seed = (seed ^ b as u64).wrapping_mul(0x100000001b3);
                 }
-                self.entries.sort_by_key(|e| {
+                // 排序键只算一次，避免 O(n log n) 次路径哈希/字符串分配。
+                self.entries.sort_by_cached_key(|e| {
                     let mut h = seed;
                     for b in e.path.to_string_lossy().bytes() {
                         h = (h ^ b as u64).wrapping_mul(0x100000001b3);
@@ -128,14 +129,10 @@ impl Collection {
                 });
             }
             SortKey::FinderOrder => self.entries.sort_by_key(|e| e.finder_order),
-            SortKey::Name => self
+            SortKey::Name => self.entries.sort_by_cached_key(|e| e.file_name()),
+            SortKey::Extension => self
                 .entries
-                .sort_by(|a, b| a.file_name().cmp(&b.file_name())),
-            SortKey::Extension => self.entries.sort_by(|a, b| {
-                a.extension_lower()
-                    .cmp(&b.extension_lower())
-                    .then_with(|| a.file_name().cmp(&b.file_name()))
-            }),
+                .sort_by_cached_key(|e| (e.extension_lower(), e.file_name())),
             SortKey::Created => self
                 .entries
                 .sort_by_key(|e| e.created.unwrap_or(0.0).to_bits()),
@@ -286,6 +283,33 @@ mod tests {
         assert_eq!(c.current_path().unwrap(), PathBuf::from("a.jpg"));
         assert_eq!(c.previous().unwrap().file_name(), "b.jpg");
         assert_eq!(c.next().unwrap().file_name(), "a.jpg");
+    }
+
+    #[test]
+    fn name_sort_is_stable_for_duplicate_names_in_subfolders() {
+        // 穿透子文件夹后不同目录常有同名文件；缓存键排序必须保持扫描顺序。
+        let mk = |p: &str, order: u32| ImageEntry {
+            path: PathBuf::from(p),
+            finder_order: order,
+            ..entry("x.jpg", 1)
+        };
+        let mut c = Collection::from_entries(
+            None,
+            vec![mk("b/IMG.jpg", 1), mk("a/IMG.jpg", 2), mk("c/AAA.jpg", 3)],
+            SortKey::Name,
+            true,
+            true,
+            Filter::default(),
+        );
+        assert_eq!(
+            c.entries.iter().map(|e| e.finder_order).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
+        c.apply_sort_and_filter();
+        assert_eq!(
+            c.entries.iter().map(|e| e.finder_order).collect::<Vec<_>>(),
+            vec![3, 1, 2]
+        );
     }
 
     #[test]

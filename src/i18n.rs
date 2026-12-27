@@ -88,6 +88,21 @@ pub struct Strings {
     pub hints_double: &'static str,
     pub hints_keys: &'static str,
     pub tags_view_title: &'static str,
+    // 系统级对话框（NSOpenPanel / NSSavePanel / NSAlert）的文案。这些控件不读
+    // 应用内的 i18n，需要显式按当前界面语言设置；`{name}` 为文件名占位符。
+    pub dlg_open_image_title: &'static str,
+    pub dlg_open_folder_title: &'static str,
+    pub dlg_open_prompt: &'static str,
+    pub dlg_choose_prompt: &'static str,
+    pub dlg_save_title: &'static str,
+    pub dlg_name_label: &'static str,
+    pub dlg_delete_title: &'static str,
+    pub dlg_delete_message: &'static str,
+    pub dlg_delete_ok: &'static str,
+    pub dlg_reload_title: &'static str,
+    pub dlg_reload_message: &'static str,
+    pub dlg_reload_ok: &'static str,
+    pub dlg_reload_ignore: &'static str,
 }
 
 const ZH_CN: Strings = Strings {
@@ -175,6 +190,19 @@ const ZH_CN: Strings = Strings {
     hints_double: "双击：放大 / 全屏 / 关闭",
     hints_keys: "← → 翻页 · ↑ ↓ 缩放 · Esc 关闭",
     tags_view_title: "标签",
+    dlg_open_image_title: "打开图片",
+    dlg_open_folder_title: "打开文件夹",
+    dlg_open_prompt: "打开",
+    dlg_choose_prompt: "选择",
+    dlg_save_title: "导出图片",
+    dlg_name_label: "名称：",
+    dlg_delete_title: "删除图片",
+    dlg_delete_message: "确定要将「{name}」移到废纸篓吗？",
+    dlg_delete_ok: "删除",
+    dlg_reload_title: "文件夹内容已变化",
+    dlg_reload_message: "是否重新载入当前文件夹？",
+    dlg_reload_ok: "重新载入",
+    dlg_reload_ignore: "忽略",
 };
 
 const ZH_TW: Strings = Strings {
@@ -262,6 +290,19 @@ const ZH_TW: Strings = Strings {
     hints_double: "雙擊：放大 / 全螢幕 / 關閉",
     hints_keys: "← → 翻頁 · ↑ ↓ 縮放 · Esc 關閉",
     tags_view_title: "標籤",
+    dlg_open_image_title: "開啟圖片",
+    dlg_open_folder_title: "開啟資料夾",
+    dlg_open_prompt: "開啟",
+    dlg_choose_prompt: "選擇",
+    dlg_save_title: "匯出圖片",
+    dlg_name_label: "名稱：",
+    dlg_delete_title: "刪除圖片",
+    dlg_delete_message: "確定要將「{name}」移到垃圾桶嗎？",
+    dlg_delete_ok: "刪除",
+    dlg_reload_title: "資料夾內容已變化",
+    dlg_reload_message: "是否重新載入目前資料夾？",
+    dlg_reload_ok: "重新載入",
+    dlg_reload_ignore: "忽略",
 };
 
 const EN: Strings = Strings {
@@ -349,6 +390,19 @@ const EN: Strings = Strings {
     hints_double: "Double-click: Zoom / Fullscreen / Close",
     hints_keys: "← → Page · ↑ ↓ Zoom · Esc Close",
     tags_view_title: "Tags",
+    dlg_open_image_title: "Open Image",
+    dlg_open_folder_title: "Open Folder",
+    dlg_open_prompt: "Open",
+    dlg_choose_prompt: "Choose",
+    dlg_save_title: "Export Image",
+    dlg_name_label: "Name:",
+    dlg_delete_title: "Delete Image",
+    dlg_delete_message: "Move \"{name}\" to the Trash?",
+    dlg_delete_ok: "Delete",
+    dlg_reload_title: "Folder Contents Changed",
+    dlg_reload_message: "Reload the current folder?",
+    dlg_reload_ok: "Reload",
+    dlg_reload_ignore: "Ignore",
 };
 
 impl Language {
@@ -357,6 +411,65 @@ impl Language {
             Self::SimplifiedChinese => &ZH_CN,
             Self::TraditionalChinese => &ZH_TW,
             Self::English => &EN,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LANGS: [Language; 3] = [
+        Language::SimplifiedChinese,
+        Language::TraditionalChinese,
+        Language::English,
+    ];
+
+    fn dialog_fields(s: &Strings) -> [&'static str; 13] {
+        [
+            s.dlg_open_image_title,
+            s.dlg_open_folder_title,
+            s.dlg_open_prompt,
+            s.dlg_choose_prompt,
+            s.dlg_save_title,
+            s.dlg_name_label,
+            s.dlg_delete_title,
+            s.dlg_delete_message,
+            s.dlg_delete_ok,
+            s.dlg_reload_title,
+            s.dlg_reload_message,
+            s.dlg_reload_ok,
+            s.dlg_reload_ignore,
+        ]
+    }
+
+    #[test]
+    fn every_language_has_non_empty_dialog_strings() {
+        for lang in LANGS {
+            for (i, value) in dialog_fields(lang.strings()).iter().enumerate() {
+                assert!(!value.is_empty(), "{lang:?} dialog field {i} is empty");
+            }
+        }
+    }
+
+    #[test]
+    fn english_dialog_strings_are_ascii() {
+        for (i, value) in dialog_fields(Language::English.strings())
+            .iter()
+            .enumerate()
+        {
+            assert!(value.is_ascii(), "English dialog field {i} = {value:?}");
+        }
+    }
+
+    #[test]
+    fn delete_message_uses_name_placeholder() {
+        for lang in LANGS {
+            let template = lang.strings().dlg_delete_message;
+            assert!(template.contains("{name}"), "{lang:?} lost the placeholder");
+            let rendered = template.replace("{name}", "IMG_0001.JPG");
+            assert!(rendered.contains("IMG_0001.JPG"));
+            assert!(!rendered.contains("{name}"));
         }
     }
 }

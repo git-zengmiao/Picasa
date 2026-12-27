@@ -3,7 +3,16 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>zh-Hans</string>
+    <!-- 应用内部用 i18n.rs 做三语文案，没有 .lproj 资源；必须显式声明支持的语言，
+         否则 AppKit 判定本应用只支持英文，NSOpenPanel / NSSavePanel 的按钮、标题
+         以及 .localized 标准目录（文稿 / 图片 / 下载）都会回退成英文物理名。 -->
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>zh-Hans</string>
+        <string>zh-Hant</string>
+        <string>en</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>picasa</string>
     <key>CFBundleIdentifier</key>
@@ -36,7 +45,7 @@
     <array>
         <dict>
             <key>CFBundleTypeName</key>
-            <string>Image</string>
+            <string>图片</string>
             <key>CFBundleTypeRole</key>
             <string>Viewer</string>
             <key>LSItemContentTypes</key>

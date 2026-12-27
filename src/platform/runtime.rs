@@ -63,8 +63,8 @@ use crate::ui::sidebar::{
 };
 use crate::ui::slideshow::{SlideshowTimer, build_slideshow_hud};
 use crate::ui::thumbnail_bar::{
-    THUMB_TAG_BASE, ThumbCache, ThumbKey, apply_thumbnail, bar_height, bar_step, build_bar,
-    thumbnail_size_px,
+    THUMB_TAG_BASE, ThumbCache, ThumbKey, apply_thumbnail, bar_button_side, bar_height, bar_item_x,
+    bar_step, build_bar, sync_bar_buttons, thumbnail_size_px, visible_index_range,
 };
 use crate::ui::toolbar::{TOOLBAR_HEIGHT, TOOLBAR_MARGIN, ToolbarState, build_toolbar};
 
@@ -444,7 +444,7 @@ define_class!(
             } else {
                 return;
             };
-            if (THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+            if tag >= THUMB_TAG_BASE {
                 self.jump_to_index((tag - THUMB_TAG_BASE) as usize);
                 self.focus_canvas();
             } else if (TAG_BUTTON_BASE..TAG_BUTTON_BASE + 16).contains(&tag) {
@@ -595,7 +595,7 @@ define_class!(
             match policy {
                 FileChangePolicy::Ignore => return,
                 FileChangePolicy::Ask => {
-                    if !dialog::confirm_reload() {
+                    if !dialog::confirm_reload(self.language()) {
                         return;
                     }
                 }
@@ -613,14 +613,7 @@ define_class!(
             if let Some(folder) = rt.collection.folder.clone() {
                 let current = rt.collection.current_path();
                 let entries = rt.scan_folder(&folder);
-                rt.collection = crate::domain::collection::Collection::from_entries(
-                    Some(folder),
-                    entries,
-                    rt.prefs.sort_key,
-                    rt.prefs.sort_ascending,
-                    rt.prefs.loop_browsing,
-                    rt.filter_from_prefs(),
-                );
+                rt.rebuild_collection(Some(folder), entries);
                 if let Some(path) = current {
                     rt.collection.jump_to(&path);
                 }
@@ -957,16 +950,10 @@ impl PicasaAppDelegate {
         };
         let clip = scroll.contentView();
         let visible = clip.bounds();
-        let (thumb_size, paths) = {
-            let rt = self.ivars().runtime.borrow();
-            let paths: Vec<PathBuf> = rt
-                .collection
-                .entries
-                .iter()
-                .map(|e| e.path.clone())
-                .collect();
-            (rt.prefs.thumbnail_size, paths)
-        };
+        // 虚拟化后文档视图里只有可见窗口内的按钮，直接按索引回查集合，
+        // 不再为每次滚动克隆整份路径列表。
+        let rt = self.ivars().runtime.borrow();
+        let thumb_size = rt.prefs.thumbnail_size;
         let size = thumbnail_size_px(thumb_size);
         let margin = 280.0;
         let ax0 = visible.origin.x - margin;
@@ -982,7 +969,7 @@ impl PicasaAppDelegate {
                     continue;
                 };
                 let tag = btn.tag();
-                if !(THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+                if tag < THUMB_TAG_BASE {
                     continue;
                 }
                 let f = btn.frame();
@@ -994,19 +981,50 @@ impl PicasaAppDelegate {
                     continue;
                 }
                 let idx = (tag - THUMB_TAG_BASE) as usize;
-                let Some(path) = paths.get(idx) else {
+                let Some(entry) = rt.collection.entries.get(idx) else {
                     continue;
                 };
-                let key = (path.clone(), size);
+                let key = (entry.path.clone(), size);
                 if !cache.contains_key(&key) && !pending.contains(&key) && !keys.contains(&key) {
                     keys.push(key);
                 }
             }
         }
+        drop(rt);
         if keys.is_empty() {
             return;
         }
         self.schedule_thumbnails(keys);
+    }
+
+    /// 缩略图栏虚拟化：按当前滚动位置把文档视图里的按钮增量同步到可见窗口。
+    /// 每 0.12s 的定时器与翻页选中态更新都会调用，但只操作几十个按钮。
+    fn sync_bar_window(&self) {
+        let Some(scroll) = self.ivars().media_scroll.borrow().clone() else {
+            return;
+        };
+        let Some(doc) = scroll.documentView() else {
+            return;
+        };
+        let visible = scroll.contentView().bounds();
+        let rt = self.ivars().runtime.borrow();
+        let thumb_size = rt.prefs.thumbnail_size;
+        let range = visible_index_range(
+            visible.origin.x,
+            visible.size.width,
+            thumb_size,
+            rt.collection.entries.len(),
+        );
+        let cache = self.ivars().thumb_cache.borrow();
+        sync_bar_buttons(
+            &doc,
+            &rt.collection.entries,
+            range,
+            rt.collection.index,
+            thumb_size,
+            self,
+            &cache,
+        );
     }
 
     /// 把当前选中的缩略图横向滚动到可见区域中央（仅在超出视口时调整）。
@@ -1014,24 +1032,19 @@ impl PicasaAppDelegate {
         let Some(scroll) = self.ivars().media_scroll.borrow().clone() else {
             return;
         };
-        let Some(doc) = scroll.documentView() else {
-            return;
-        };
-        let index = self.ivars().runtime.borrow().collection.index;
-        let tag = THUMB_TAG_BASE + index as isize;
-        let Some(btn) = doc.subviews().iter().find_map(|sub| {
-            let btn = sub.downcast_ref::<NSButton>()?;
-            (btn.tag() == tag).then(|| btn.frame())
-        }) else {
-            return;
+        // 位置由索引直接算，不依赖按钮是否已实例化（虚拟化后远处的按钮可能尚未创建）。
+        let (index, thumb_size) = {
+            let rt = self.ivars().runtime.borrow();
+            (rt.collection.index, rt.prefs.thumbnail_size)
         };
         let clip = scroll.contentView();
         let visible = clip.bounds();
         let origin = visible.origin;
-        let left = btn.origin.x;
-        let right = btn.origin.x + btn.size.width;
+        let left = bar_item_x(index, thumb_size);
+        let side = bar_button_side(thumb_size);
+        let right = left + side;
         if left < origin.x || right > origin.x + visible.size.width {
-            let centered = left - (visible.size.width - btn.size.width) / 2.0;
+            let centered = left - (visible.size.width - side) / 2.0;
             scroll_to(&scroll, centered, origin.y);
         }
     }
@@ -1213,7 +1226,7 @@ impl PicasaAppDelegate {
             Err(e) => {
                 self.redraw();
                 let prefix = self.ui_text("裁剪失败", "裁剪失敗", "Crop failed");
-                dialog::show_error(&format!("{prefix}：{e}"));
+                self.show_error(&format!("{prefix}：{e}"));
             }
         }
     }
@@ -1332,12 +1345,12 @@ impl PicasaAppDelegate {
         let mtm = self.mtm();
         match action {
             SidebarAction::OpenFile => {
-                if let Some(p) = dialog::open_image_panel() {
+                if let Some(p) = dialog::open_image_panel(self.language()) {
                     self.open_path(&p, false, mtm);
                 }
             }
             SidebarAction::OpenFolder => {
-                if let Some(p) = dialog::open_folder_panel() {
+                if let Some(p) = dialog::open_folder_panel(self.language()) {
                     self.open_folder_ui(&p, true, mtm);
                 }
             }
@@ -1799,7 +1812,9 @@ impl PicasaAppDelegate {
         if sidebar_visible {
             self.apply_sidebar_selection(current_path.as_deref(), current_folder.as_deref());
         }
+        // 先把滚动位置对齐到当前项，再补齐新位置上的按钮（按钮自带正确选中态）。
         self.scroll_selection_into_view();
+        self.sync_bar_window();
         self.update_title();
     }
 
@@ -1875,6 +1890,7 @@ impl PicasaAppDelegate {
         // 偏好去抖写盘：即使没有后台任务也要检查。
         self.ivars().runtime.borrow().flush_prefs();
         if self.ivars().media_dirty.replace(false) {
+            self.sync_bar_window();
             self.schedule_visible_media_thumbs();
         }
         let results = async_tasks::drain(&self.ivars().tasks);
@@ -1931,6 +1947,7 @@ impl PicasaAppDelegate {
                     let saved_view = same_image.then(|| (rt.zoom_override, rt.free_zoom));
                     rt.original = Some(decoded.image.clone());
                     rt.decoded = Some(decoded);
+                    rt.sync_current_tag_from_decoded();
                     rt.frame_index = 0;
                     rt.detail_requested = false;
                     rt.edited_since_load = false;
@@ -2071,7 +2088,7 @@ impl PicasaAppDelegate {
                     } else if e.contains("文字识别") || e.contains("Vision") {
                         self.show_ocr_toast(&e);
                     } else if e.starts_with("导出失败") {
-                        dialog::show_error(&e);
+                        self.show_error(&e);
                     }
                     self.set_status(&e);
                 }
@@ -2196,7 +2213,7 @@ impl PicasaAppDelegate {
             slideshow_active,
             slideshow_paused,
             prefs,
-            paths,
+            paths_len,
             index,
             folder,
             workspace_root,
@@ -2217,11 +2234,7 @@ impl PicasaAppDelegate {
                 rt.slideshow_active,
                 rt.slideshow_paused,
                 rt.prefs.clone(),
-                rt.collection
-                    .entries
-                    .iter()
-                    .map(|e| e.path.clone())
-                    .collect::<Vec<PathBuf>>(),
+                rt.collection.entries.len(),
                 rt.collection.index,
                 rt.collection.folder.clone(),
                 rt.workspace_root.clone(),
@@ -2283,7 +2296,7 @@ impl PicasaAppDelegate {
                 lang.hash(&mut hasher);
                 workspace_root.hash(&mut hasher);
                 folder.hash(&mut hasher);
-                paths.len().hash(&mut hasher);
+                paths_len.hash(&mut hasher);
                 for p in &expanded {
                     p.hash(&mut hasher);
                 }
@@ -2368,14 +2381,22 @@ impl PicasaAppDelegate {
         if bar_visible {
             let mut hasher = DefaultHasher::new();
             folder.hash(&mut hasher);
-            paths.len().hash(&mut hasher);
+            paths_len.hash(&mut hasher);
             prefs.thumbnail_size.to_bits().hash(&mut hasher);
             canvas_w.to_bits().hash(&mut hasher);
             let sig = hasher.finish();
             if sig != self.ivars().bar_sig.get() || self.ivars().bar_view.borrow().is_none() {
                 let bar = {
+                    let rt = self.ivars().runtime.borrow();
                     let cache = self.ivars().thumb_cache.borrow();
-                    build_bar(&paths, index, prefs.thumbnail_size, self, &cache, canvas_w)
+                    build_bar(
+                        &rt.collection.entries,
+                        index,
+                        prefs.thumbnail_size,
+                        self,
+                        &cache,
+                        canvas_w,
+                    )
                 };
                 bar.setFrame(NSRect::new(
                     NSPoint::new(left, 0.0),
@@ -2520,7 +2541,7 @@ impl PicasaAppDelegate {
             let mut hasher = DefaultHasher::new();
             lang.hash(&mut hasher);
             index.hash(&mut hasher);
-            paths.len().hash(&mut hasher);
+            paths_len.hash(&mut hasher);
             slideshow_paused.hash(&mut hasher);
             file_name.hash(&mut hasher);
             w.to_bits().hash(&mut hasher);
@@ -2533,7 +2554,7 @@ impl PicasaAppDelegate {
                     &prefs,
                     &file_name,
                     index,
-                    paths.len(),
+                    paths_len,
                     slideshow_paused,
                     self,
                 );
@@ -2759,12 +2780,22 @@ impl PicasaAppDelegate {
         });
     }
 
+    /// 当前界面语言；系统级对话框的文案要跟着偏好设置走。
+    fn language(&self) -> Language {
+        self.ivars().runtime.borrow().prefs.language
+    }
+
     fn ui_text(&self, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
         match self.ivars().runtime.borrow().prefs.language {
             Language::SimplifiedChinese => zh,
             Language::TraditionalChinese => tw,
             Language::English => en,
         }
+    }
+
+    /// 错误提示统一在这里注入当前语言，调用点只需关心消息内容。
+    fn show_error(&self, message: &str) {
+        dialog::show_error(message, self.language());
     }
 
     fn toggle_slideshow(&self) {
@@ -2974,6 +3005,7 @@ impl PicasaAppDelegate {
             {
                 rt.original = Some(decoded.image.clone());
                 rt.decoded = Some(decoded);
+                rt.sync_current_tag_from_decoded();
                 rt.frame_index = 0;
                 rt.detail_requested = false;
                 rt.edited_since_load = false;
@@ -3070,7 +3102,7 @@ impl PicasaAppDelegate {
                 "{}: {e}",
                 self.ui_text("设置标签失败", "設定標籤失敗", "Failed to set tag")
             );
-            dialog::show_error(&msg);
+            self.show_error(&msg);
             return;
         }
         {
@@ -3108,7 +3140,7 @@ impl PicasaAppDelegate {
                 "{}: {e}",
                 self.ui_text("设置标签失败", "設定標籤失敗", "Failed to set tags")
             );
-            dialog::show_error(&msg);
+            self.show_error(&msg);
             return;
         }
         {
@@ -3260,12 +3292,12 @@ impl PicasaAppDelegate {
             Command::HideApp => NSApplication::sharedApplication(mtm).hide(None),
             Command::Quit => NSApplication::sharedApplication(mtm).terminate(None),
             Command::OpenFile => {
-                if let Some(p) = dialog::open_image_panel() {
+                if let Some(p) = dialog::open_image_panel(self.language()) {
                     self.open_path(&p, false, mtm);
                 }
             }
             Command::OpenFolder => {
-                if let Some(p) = dialog::open_folder_panel() {
+                if let Some(p) = dialog::open_folder_panel(self.language()) {
                     self.open_path(&p, false, mtm);
                 }
             }
@@ -3301,7 +3333,7 @@ impl PicasaAppDelegate {
                         p.pin_text_max_width,
                     ) {
                         Ok(img) => self.create_pin_window(img, mtm),
-                        Err(e) => dialog::show_error(&e.to_string()),
+                        Err(e) => self.show_error(&e.to_string()),
                     }
                 }
                 clipboard::PasteboardContent::Files(files) => {
@@ -3309,7 +3341,11 @@ impl PicasaAppDelegate {
                         self.open_path(first, true, mtm);
                     }
                 }
-                clipboard::PasteboardContent::Empty => dialog::show_error("剪贴板中没有可用内容"),
+                clipboard::PasteboardContent::Empty => self.show_error(self.ui_text(
+                    "剪贴板中没有可用内容",
+                    "剪貼板中沒有可用內容",
+                    "No usable content on the clipboard",
+                )),
             },
             Command::CloseWindow => {
                 let app = NSApplication::sharedApplication(mtm);
@@ -3342,9 +3378,10 @@ impl PicasaAppDelegate {
                     .and_then(|p| p.file_stem())
                     .map(|s| format!("{}-export.png", s.to_string_lossy()))
                     .unwrap_or_else(|| "Picasa-export.png".into());
-                if let (Some(img), Some(dest)) =
-                    (current, dialog::save_export_panel(&default_name, "png"))
-                {
+                if let (Some(img), Some(dest)) = (
+                    current,
+                    dialog::save_export_panel(&default_name, "png", self.language()),
+                ) {
                     let ext = dest
                         .extension()
                         .and_then(|e| e.to_str())
@@ -3380,12 +3417,15 @@ impl PicasaAppDelegate {
                     .and_then(|e| e.path.file_name())
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                if !dialog::confirm_delete(&name, cmd == Command::DeleteSilent) {
+                if !dialog::confirm_delete(&name, cmd == Command::DeleteSilent, self.language()) {
                     return;
                 }
                 let result = self.ivars().runtime.borrow_mut().delete_current();
                 if let Err(e) = result {
-                    dialog::show_error(&format!("删除失败：{e}"));
+                    self.show_error(&format!(
+                        "{}{e}",
+                        self.ui_text("删除失败：", "刪除失敗：", "Delete failed: ")
+                    ));
                 }
                 self.redraw();
                 self.refresh_overlays();
@@ -3506,6 +3546,15 @@ impl PicasaAppDelegate {
             | Command::FlipHorizontal
             | Command::FlipVertical => {
                 let backing = self.current_backing();
+                let edit_fail_prefix = self.ui_text("编辑失败：", "編輯失敗：", "Edit failed: ");
+                let write_ori_fail_prefix = self.ui_text(
+                    "写入旋转信息失败：",
+                    "寫入旋轉資訊失敗：",
+                    "Write orientation failed: ",
+                );
+                let rotate_fail_prefix =
+                    self.ui_text("旋转失败：", "旋轉失敗：", "Rotation failed: ");
+                let mut edit_error: Option<String> = None;
                 // 旋转：同步写入文件原生方向（JPEG/PNG 的 EXIF Orientation、
                 // HEIC/HEIF 的 irot），不重新编码像素，下次打开及其他应用都能保持旋转结果。
                 let mut written_orientation: Option<u8> = None;
@@ -3536,7 +3585,7 @@ impl PicasaAppDelegate {
                             // 不支持的原生方向字段：保持仅内存旋转。
                         }
                         Err(e) => {
-                            write_error = Some(format!("写入旋转信息失败：{e}"));
+                            write_error = Some(format!("{write_ori_fail_prefix}{e}"));
                         }
                     }
                 }
@@ -3566,7 +3615,7 @@ impl PicasaAppDelegate {
                                         rt.original = Some(new_original);
                                     }
                                     Err(e) => {
-                                        write_error = Some(format!("旋转失败：{e}"));
+                                        write_error = Some(format!("{rotate_fail_prefix}{e}"));
                                     }
                                 }
                             }
@@ -3578,12 +3627,17 @@ impl PicasaAppDelegate {
                         rt.edit.rotation_quarters = 0;
                     }
                     if let Err(e) = rt.apply_edit_to_decoded() {
-                        dialog::show_error(&format!("编辑失败：{e}"));
+                        // 此处仍持有 runtime.borrow_mut()，不能调用会再次 borrow 的
+                        // show_error / ui_text；先收集消息，出作用域再弹框。
+                        edit_error = Some(format!("{edit_fail_prefix}{e}"));
                     }
                     rt.set_zoom_override(ZoomMode::FitWindow, backing);
                 }
+                if let Some(msg) = edit_error {
+                    self.show_error(&msg);
+                }
                 if let Some(msg) = write_error {
-                    dialog::show_error(&msg);
+                    self.show_error(&msg);
                 }
                 if written_orientation.is_some()
                     && let Some(path) = rotate_path
@@ -3674,7 +3728,10 @@ impl PicasaAppDelegate {
                     .map(|d| d.image.clone())
                     && let Err(e) = clipboard::copy_image(&img)
                 {
-                    dialog::show_error(&format!("拷贝图像失败：{e}"));
+                    self.show_error(&format!(
+                        "{}{e}",
+                        self.ui_text("拷贝图像失败：", "拷貝圖像失敗：", "Copy image failed: ")
+                    ));
                 }
             }
             Command::CopySubject => {
@@ -3776,7 +3833,10 @@ impl PicasaAppDelegate {
                     .map(|e| e.path.clone())
                     .collect();
                 if let Err(e) = imageio::clear_all_color_tags(&paths) {
-                    dialog::show_error(&format!("清除标签失败：{e}"));
+                    self.show_error(&format!(
+                        "{}{e}",
+                        self.ui_text("清除标签失败：", "清除標籤失敗：", "Clear tags failed: ")
+                    ));
                 }
                 {
                     let mut rt = self.ivars().runtime.borrow_mut();
@@ -3815,11 +3875,21 @@ impl PicasaAppDelegate {
                     rt.save_prefs();
                 }
                 Ok(_) => {}
-                Err(e) => dialog::show_error(&format!("授权失败：{e}")),
+                Err(e) => self.show_error(&format!(
+                    "{}{e}",
+                    self.ui_text("授权失败：", "授權失敗：", "Authorization failed: ")
+                )),
             },
             Command::SetDefaultApp => {
                 if let Err(e) = security::set_as_default_viewer() {
-                    dialog::show_error(&format!("设为默认应用失败：{e}"));
+                    self.show_error(&format!(
+                        "{}{e}",
+                        self.ui_text(
+                            "设为默认应用失败：",
+                            "設為預設應用程式失敗：",
+                            "Set as default app failed: "
+                        )
+                    ));
                 }
             }
             Command::PermissionsOk => {
@@ -3908,7 +3978,14 @@ impl PicasaAppDelegate {
                         self.refresh_overlays();
                         self.redraw();
                     }
-                    Err(e) => dialog::show_error(&format!("重置配置失败：{e}")),
+                    Err(e) => self.show_error(&format!(
+                        "{}{e}",
+                        self.ui_text(
+                            "重置配置失败：",
+                            "重設配置失敗：",
+                            "Reset settings failed: "
+                        )
+                    )),
                 }
             }
             Command::SlideshowTick => self.slideshow_tick(objc2::sel!(slideshowTick:), self),
@@ -4037,6 +4114,7 @@ impl PicasaAppDelegate {
                     if let Some(i) = popup_idx() {
                         rt.prefs.sort_key = SortKey::ALL[i.min(8)];
                         rt.collection.sort_key = rt.prefs.sort_key;
+                        rt.ensure_color_tags();
                         rt.collection.apply_sort_and_filter();
                     }
                 }
@@ -4278,7 +4356,11 @@ impl PicasaAppDelegate {
             rt.save_prefs();
         }
         if invalid_hotkey {
-            dialog::show_error("快捷键注册失败：请使用「修饰键+字母」形式且未被系统占用");
+            self.show_error(self.ui_text(
+                "快捷键注册失败：请使用「修饰键+字母」形式且未被系统占用",
+                "快捷鍵註冊失敗：請使用「修飾鍵+字母」形式且未被系統佔用",
+                "Hotkey registration failed: use a free \"modifier+letter\" combination",
+            ));
         }
         if matches!(control, SettingControl::Theme) {
             self.apply_theme();
@@ -6007,7 +6089,7 @@ fn collect_thumb_buttons(view: &NSView, out: &mut Vec<Retained<NSButton>>) {
     for sub in view.subviews().iter() {
         if let Ok(btn) = sub.clone().downcast::<NSButton>() {
             let tag = btn.tag();
-            if (THUMB_TAG_BASE..SETTING_TAG_BASE).contains(&tag) {
+            if tag >= THUMB_TAG_BASE {
                 out.push(btn);
             }
         } else {
