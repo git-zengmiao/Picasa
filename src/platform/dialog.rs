@@ -65,6 +65,19 @@ pub fn confirm_delete(file_name: &str, silent: bool) -> bool {
     alert.runModal() == NSAlertFirstButtonReturn
 }
 
+/// 目录内容变化时询问是否重新载入（仅 `FileChangePolicy::Ask` 使用）。
+pub fn confirm_reload() -> bool {
+    let Some(mtm) = MainThreadMarker::new() else {
+        return false;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str("文件夹内容已变化"));
+    alert.setInformativeText(&NSString::from_str("是否重新载入当前文件夹？"));
+    alert.addButtonWithTitle(&NSString::from_str("重新载入"));
+    alert.addButtonWithTitle(&NSString::from_str("忽略"));
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
 pub fn show_error(message: &str) {
     let mtm = MainThreadMarker::new().unwrap();
     let alert = NSAlert::new(mtm);

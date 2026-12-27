@@ -35,6 +35,7 @@ pub struct ToolbarState {
     pub info: bool,
     pub tags: bool,
     pub thumbnails: bool,
+    pub ocr_button: bool,
     pub playing: bool,
     pub cropping: bool,
 }
@@ -212,7 +213,7 @@ pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Ret
         icon_toggle("裁剪", "crop", Command::Crop, state.cropping),
         icon("导出", "square.and.arrow.up", Command::Export),
     ];
-    let tools = [
+    let mut tools = vec![
         icon_toggle(
             if state.playing {
                 "幻灯片播放中（Esc 结束）"
@@ -228,8 +229,10 @@ pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Ret
             state.playing,
         ),
         icon("钉在桌面", "pin", Command::OpenPin),
-        icon("识别文字", "text.viewfinder", Command::LiveTextCopy),
     ];
+    if state.ocr_button {
+        tools.push(icon("识别文字", "text.viewfinder", Command::LiveTextCopy));
+    }
     let panels = [
         icon_toggle(
             "缩略图栏",

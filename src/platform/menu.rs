@@ -8,6 +8,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSString};
 
+use crate::config::Preferences;
 use crate::ui::info_panel::{colored_symbol, tag_color};
 
 /// 菜单命令，通过 NSMenuItem.tag 传递。
@@ -390,7 +391,7 @@ pub fn setup_main_menu(target: &AnyObject) {
 }
 
 /// 图片右键菜单。
-pub fn context_menu(target: &AnyObject) -> Retained<NSMenu> {
+pub fn context_menu(target: &AnyObject, prefs: &Preferences) -> Retained<NSMenu> {
     let mtm = MainThreadMarker::new().unwrap();
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("图片操作"));
     menu.addItem(&item_with_image(
@@ -400,8 +401,12 @@ pub fn context_menu(target: &AnyObject) -> Retained<NSMenu> {
         menu_symbol("photo"),
         target,
     ));
-    menu.addItem(&item("拷贝对象", Command::CopySubject, "", target));
-    menu.addItem(&item("识别并复制文字", Command::LiveTextCopy, "", target));
+    let copy_subject = item("拷贝对象", Command::CopySubject, "", target);
+    copy_subject.setEnabled(prefs.subject_lift_enabled);
+    menu.addItem(&copy_subject);
+    let live_text = item("识别并复制文字", Command::LiveTextCopy, "", target);
+    live_text.setEnabled(prefs.ocr_enabled);
+    menu.addItem(&live_text);
     menu.addItem(&item("钉在桌面", Command::OpenPin, "", target));
     menu.addItem(&submenu(
         "标签",

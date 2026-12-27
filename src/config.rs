@@ -57,13 +57,7 @@ pub enum WheelBase {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ScrollDirection {
-    #[default]
-    Normal,
-    Reverse,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum HdrMode {
     #[default]
     Auto,
@@ -78,7 +72,7 @@ pub enum ZoomQuality {
     Nearest,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DisplayUnit {
     #[default]
     Point,
@@ -87,9 +81,9 @@ pub enum DisplayUnit {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Theme {
-    Dark,
     #[default]
     Light,
+    Dark,
     Glass,
 }
 
@@ -99,15 +93,6 @@ pub enum ImageBackground {
     Checkerboard,
     Dark,
     White,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ThumbnailSortFollow {
-    #[default]
-    Custom,
-    FinderList,
-    Random,
-    ColorTag,
 }
 
 /// 主窗口位置与大小（屏幕坐标，左下原点；宽高为内容区尺寸）。
@@ -135,7 +120,6 @@ pub struct Preferences {
     pub quit_on_last_window_close: bool,
     pub clear_history_on_exit: bool,
     pub clear_thumb_cache_on_exit: bool,
-    pub close_recent_on_exit: bool,
     pub recent_files: Vec<String>,
     pub recent_folders: Vec<String>,
 
@@ -158,20 +142,13 @@ pub struct Preferences {
     pub logitech_side_nav: bool,
     pub fixed_titlebar: bool,
     pub auto_hide_chrome: bool,
-    pub show_titlebar: bool,
     pub show_toolbar: bool,
     pub show_hints: bool,
-    pub show_page_indicator: bool,
-    pub show_loading_indicator: bool,
     pub cursor_auto_hide_fullscreen: bool,
-    pub show_big_arrows: bool,
     pub zoom_quality: ZoomQuality,
     pub display_unit: DisplayUnit,
-    pub fixed_area_width: f64,
-    pub fixed_area_height: f64,
     pub show_bottom_thumbnails: bool,
     pub thumbnail_size: f64,
-    pub sidebar_width: f64,
     pub generate_thumbnails: bool,
     pub background: ImageBackground,
     pub hdr_mode: HdrMode,
@@ -181,11 +158,8 @@ pub struct Preferences {
     pub scroll_enhance: bool,
     pub scroll_smoothing: bool,
     pub zoom_sensitivity: f64,
-    pub page_sensitivity: f64,
-    pub page_direction: ScrollDirection,
     pub loop_browsing: bool,
     pub random_page: bool,
-    pub follow_finder_sort: ThumbnailSortFollow,
 
     // 文件夹扫描
     pub recursive_subfolders: bool,
@@ -207,13 +181,11 @@ pub struct Preferences {
     pub pin_text_font_size: f64,
     pub pin_text_margin: f64,
     pub pin_text_max_width: f64,
-    pub pin_close_viewer_after_pin: bool,
 
     // AI
     pub show_ocr_button: bool,
     pub ocr_enabled: bool,
     pub subject_lift_enabled: bool,
-    pub show_tags_view: bool,
 
     // 快捷键：动作名 -> 按键组合描述，如 "Cmd+D"、"Left"
     pub shortcuts: BTreeMap<String, String>,
@@ -238,7 +210,6 @@ impl Default for Preferences {
             quit_on_last_window_close: true,
             clear_history_on_exit: false,
             clear_thumb_cache_on_exit: true,
-            close_recent_on_exit: false,
             recent_files: Vec::new(),
             recent_folders: Vec::new(),
 
@@ -255,20 +226,13 @@ impl Default for Preferences {
             logitech_side_nav: true,
             fixed_titlebar: false,
             auto_hide_chrome: true,
-            show_titlebar: true,
             show_toolbar: true,
             show_hints: true,
-            show_page_indicator: true,
-            show_loading_indicator: true,
             cursor_auto_hide_fullscreen: true,
-            show_big_arrows: false,
             zoom_quality: ZoomQuality::Linear,
             display_unit: DisplayUnit::Point,
-            fixed_area_width: 1200.0,
-            fixed_area_height: 800.0,
             show_bottom_thumbnails: false,
             thumbnail_size: 64.0,
-            sidebar_width: 180.0,
             generate_thumbnails: true,
             background: ImageBackground::Checkerboard,
             hdr_mode: HdrMode::Auto,
@@ -277,11 +241,8 @@ impl Default for Preferences {
             scroll_enhance: false,
             scroll_smoothing: true,
             zoom_sensitivity: 1.0,
-            page_sensitivity: 1.0,
-            page_direction: ScrollDirection::Normal,
             loop_browsing: true,
             random_page: false,
-            follow_finder_sort: ThumbnailSortFollow::Custom,
 
             recursive_subfolders: false,
             sort_key: SortKey::Name,
@@ -300,15 +261,13 @@ impl Default for Preferences {
             pin_text_font_size: 14.0,
             pin_text_margin: 12.0,
             pin_text_max_width: 480.0,
-            pin_close_viewer_after_pin: false,
 
             show_ocr_button: true,
             ocr_enabled: true,
             subject_lift_enabled: true,
-            show_tags_view: false,
 
             shortcuts,
-            global_pin_shortcut: "Alt+Cmd+N".to_owned(),
+            global_pin_shortcut: "Option+Command+N".to_owned(),
         }
     }
 }
@@ -316,7 +275,49 @@ impl Default for Preferences {
 /// 历史记录最多保留条数（最近文件 / 最近文件夹各自按此上限，优先保留最新记录）。
 pub const RECENT_LIMIT: usize = 10;
 
+/// 把旧版 Windows 风格修饰键名统一成 macOS 术语（Alt→Option、Cmd→Command、Ctrl→Control）。
+/// 只替换 `+` 分隔的 token，键名部分（包括作为键名的 `+` 自身）保持不变。
+fn normalize_shortcut_spelling(text: &str) -> String {
+    fn canonical(part: &str) -> &str {
+        match part {
+            "Alt" => "Option",
+            "Cmd" => "Command",
+            "Ctrl" => "Control",
+            other => other,
+        }
+    }
+    let mut parts = text.split('+');
+    let Some(first) = parts.next() else {
+        return String::new();
+    };
+    let mut out = String::from(canonical(first));
+    for part in parts {
+        out.push('+');
+        out.push_str(canonical(part));
+    }
+    out
+}
+
 impl Preferences {
+    /// 升级旧配置文件里的修饰键拼写，返回是否发生变化。
+    /// `KeyCombo::parse` 仍同时接受新旧拼写，这里只统一存储与 UI 展示。
+    fn normalize_shortcut_names(&mut self) -> bool {
+        let mut changed = false;
+        let normalized = normalize_shortcut_spelling(&self.global_pin_shortcut);
+        if normalized != self.global_pin_shortcut {
+            self.global_pin_shortcut = normalized;
+            changed = true;
+        }
+        for combo in self.shortcuts.values_mut() {
+            let normalized = normalize_shortcut_spelling(combo);
+            if normalized != *combo {
+                *combo = normalized;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// 默认配置路径：`~/Library/Application Support/picasa/config.json`。
     pub fn default_path() -> Result<PathBuf> {
         let home = std::env::var_os("HOME")
@@ -331,7 +332,14 @@ impl Preferences {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path)?;
-        serde_json::from_str(&text).map_err(|e| PicasaError::Config(format!("配置解析失败：{e}")))
+        let mut prefs: Self = serde_json::from_str(&text)
+            .map_err(|e| PicasaError::Config(format!("配置解析失败：{e}")))?;
+        // 旧配置里的 "Alt+Cmd+N" / "Alt+Z" 等拼写迁移为 macOS 术语，
+        // 一次性写回；磁盘不可写时忽略，内存中的值已归一化，不影响启动。
+        if prefs.normalize_shortcut_names() {
+            let _ = prefs.save(path);
+        }
+        Ok(prefs)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -427,5 +435,49 @@ mod recent_tests {
         assert_eq!(prefs.recent_files[0], "/tmp/f11.jpg");
         assert_eq!(prefs.recent_folders[0], "/tmp/d11");
         assert!(!prefs.recent_files.contains(&"/tmp/f0.jpg".to_owned()));
+    }
+
+    #[test]
+    fn shortcut_spelling_only_rewrites_modifier_tokens() {
+        assert_eq!(normalize_shortcut_spelling("Alt+Cmd+N"), "Option+Command+N");
+        assert_eq!(normalize_shortcut_spelling("Alt+Z"), "Option+Z");
+        assert_eq!(
+            normalize_shortcut_spelling("Shift+Cmd+T"),
+            "Shift+Command+T"
+        );
+        assert_eq!(
+            normalize_shortcut_spelling("Ctrl+Cmd+F"),
+            "Control+Command+F"
+        );
+        // 键名与已是 macOS 术语的串不受影响。
+        assert_eq!(normalize_shortcut_spelling("Esc"), "Esc");
+        assert_eq!(
+            normalize_shortcut_spelling("Option+Command+N"),
+            "Option+Command+N"
+        );
+        assert_eq!(normalize_shortcut_spelling("Shift++"), "Shift++");
+    }
+
+    #[test]
+    fn load_migrates_legacy_shortcut_spelling() {
+        let path = std::env::temp_dir().join("picasa_test_config_legacy_shortcut.json");
+        let mut legacy = Preferences {
+            global_pin_shortcut: "Alt+Cmd+N".to_owned(),
+            ..Preferences::default()
+        };
+        legacy.set_shortcut(crate::domain::shortcuts::Action::ToggleChrome, "Alt+Z");
+        legacy.save(&path).expect("save legacy config");
+
+        let loaded = Preferences::load(&path).expect("load config");
+        assert_eq!(loaded.global_pin_shortcut, "Option+Command+N");
+        assert_eq!(
+            loaded.shortcut(crate::domain::shortcuts::Action::ToggleChrome),
+            Some("Option+Z")
+        );
+        // 迁移结果已写回磁盘，下次加载不会重复迁移。
+        let text = std::fs::read_to_string(&path).expect("read migrated config");
+        assert!(text.contains("Option+Command+N"));
+        assert!(text.contains("Option+Z"));
+        let _ = std::fs::remove_file(&path);
     }
 }

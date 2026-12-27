@@ -4,6 +4,7 @@ pub mod async_tasks;
 pub mod clipboard;
 pub mod dialog;
 pub mod fs;
+pub mod hotkey;
 pub mod imageio;
 pub mod menu;
 pub mod runtime;

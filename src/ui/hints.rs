@@ -9,6 +9,7 @@ use crate::config::Preferences;
 use crate::domain::image_info::ImageInfo;
 use crate::i18n::Language;
 use crate::ui::glass::{PANEL_RADIUS, glass_panel};
+use crate::ui::info_panel::format_dimensions;
 
 fn label(text: &str, x: f64, y: f64, w: f64, h: f64, size: f64) -> Retained<NSTextField> {
     let mtm = MainThreadMarker::new().unwrap();
@@ -64,7 +65,7 @@ pub fn build_hints(prefs: &Preferences) -> Retained<NSView> {
 /// 图片信息面板（EXIF / IPTC / 尺寸 / 焦距 / HDR / 标签）。
 pub fn build_info_view(info: &ImageInfo, prefs: &Preferences) -> Retained<NSView> {
     let mtm = MainThreadMarker::new().unwrap();
-    let lines = info_lines(info, prefs.language);
+    let lines = info_lines(info, prefs);
     let height = (lines.len() as f64 * 20.0 + 24.0).max(80.0);
     let view = NSView::initWithFrame(
         NSView::alloc(mtm),
@@ -84,17 +85,16 @@ pub fn build_info_view(info: &ImageInfo, prefs: &Preferences) -> Retained<NSView
     view
 }
 
-fn info_lines(info: &ImageInfo, lang: Language) -> Vec<String> {
+fn info_lines(info: &ImageInfo, prefs: &Preferences) -> Vec<String> {
     let zh = matches!(
-        lang,
+        prefs.language,
         Language::SimplifiedChinese | Language::TraditionalChinese
     );
     let mut out = Vec::new();
     out.push(format!(
-        "{}: {} × {} ({} MP)",
+        "{}: {} ({} MP)",
         if zh { "尺寸" } else { "Dimensions" },
-        info.pixel_width,
-        info.pixel_height,
+        format_dimensions(info, prefs.display_unit),
         info.megapixels()
     ));
     out.push(format!(

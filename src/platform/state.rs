@@ -312,6 +312,14 @@ impl Runtime {
         Ok(applied)
     }
 
+    /// 把偏好中的格式/标签过滤同步到当前集合并重新排序过滤。
+    /// 当前图被过滤掉时 `Collection::apply_sort_and_filter` 会自动选到新的当前图。
+    pub fn apply_filter_from_prefs(&mut self) {
+        self.collection.filter = self.filter_from_prefs();
+        self.collection.apply_sort_and_filter();
+        self.needs_redraw = true;
+    }
+
     pub fn filter_from_prefs(&self) -> Filter {
         Filter {
             extensions: self.prefs.format_filter.clone(),
@@ -494,6 +502,18 @@ impl Runtime {
         Ok(())
     }
 
+    /// 替换当前解码结果但保留视图缩放/平移（切换 HDR 模式时调用）。
+    pub fn replace_decoded_keep_view(&mut self, decoded: imageio::DecodedImage) {
+        self.original = Some(decoded.image.clone());
+        self.decoded = Some(decoded);
+        self.detail_requested = false;
+        self.detail_generation = self.detail_generation.wrapping_add(1);
+        self.clear_hd();
+        self.edited_since_load = false;
+        self.last_error = None;
+        self.needs_redraw = true;
+    }
+
     /// 将当前编辑状态（旋转/翻转/裁剪）应用到原始图像。
     pub fn apply_edit_to_decoded(&mut self) -> Result<()> {
         let Some(original) = self.original.as_ref() else {
@@ -653,6 +673,17 @@ impl Runtime {
     pub fn random_page(&mut self) -> Result<()> {
         self.collection.random_page();
         self.decode_current()
+    }
+
+    /// 按「随机翻页」偏好切换集合中的当前项（不触发解码，由调用方统一调度）。
+    pub fn step_collection(&mut self, forward: bool) {
+        if self.prefs.random_page {
+            self.collection.random_page();
+        } else if forward {
+            self.collection.next();
+        } else {
+            self.collection.previous();
+        }
     }
 
     /// 按当前缩放形态重新布局（窗口尺寸变化、切换图片或切换模式时调用）。

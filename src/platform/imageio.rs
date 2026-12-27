@@ -2,7 +2,9 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::config::HdrMode;
 use crate::domain::edit::{ExportFormat, ExportOptions};
 use crate::domain::image_info::{ColorTag, ImageInfo};
 use crate::error::{PicasaError, Result};
@@ -13,16 +15,17 @@ use objc2_core_foundation::{
     CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
 };
 use objc2_core_graphics::{
-    CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGDataConsumer,
-    CGImage, CGImageAlphaInfo, CGInterpolationQuality,
+    CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapInfo, CGColorSpace, CGContext,
+    CGDataConsumer, CGImage, CGImageAlphaInfo, CGImageComponentInfo, CGInterpolationQuality,
+    kCGColorSpaceExtendedSRGB,
 };
 use objc2_foundation::{
     NSArray, NSData, NSNumber, NSString, NSURL, NSURLLabelNumberKey, NSURLTagNamesKey,
 };
 use objc2_image_io::{
     CGImageDestination, CGImageSource, kCGImageAuxiliaryDataTypeHDRGainMap,
-    kCGImageDestinationLossyCompressionQuality, kCGImagePropertyDepth,
-    kCGImagePropertyExifApertureValue, kCGImagePropertyExifColorSpace,
+    kCGImageAuxiliaryDataTypeISOGainMap, kCGImageDestinationLossyCompressionQuality,
+    kCGImagePropertyDepth, kCGImagePropertyExifApertureValue, kCGImagePropertyExifColorSpace,
     kCGImagePropertyExifDateTimeOriginal, kCGImagePropertyExifExposureBiasValue,
     kCGImagePropertyExifExposureProgram, kCGImagePropertyExifExposureTime,
     kCGImagePropertyExifFNumber, kCGImagePropertyExifFlash, kCGImagePropertyExifFocalLenIn35mmFilm,
@@ -38,7 +41,8 @@ use objc2_image_io::{
     kCGImagePropertyTIFFOrientation, kCGImagePropertyTIFFResolutionUnit,
     kCGImagePropertyTIFFSoftware, kCGImagePropertyTIFFXResolution, kCGImagePropertyTIFFYResolution,
     kCGImageSourceCreateThumbnailFromImageAlways, kCGImageSourceCreateThumbnailFromImageIfAbsent,
-    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceThumbnailMaxPixelSize,
+    kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceDecodeToHDR,
+    kCGImageSourceShouldAllowFloat, kCGImageSourceThumbnailMaxPixelSize,
 };
 
 unsafe extern "C-unwind" {
@@ -156,6 +160,73 @@ fn options(pairs: &[(&CFString, &CFType)]) -> CFRetained<CFDictionary> {
     let values: Vec<&CFType> = pairs.iter().map(|(_, v)| *v).collect();
     let dict = CFDictionary::<CFType, CFType>::from_slices(&keys, &values);
     unsafe { CFRetained::cast_unchecked(dict) }
+}
+
+/// 当前 HDR 处理模式（主线程写入，解码后台线程读取）。
+static HDR_MODE: AtomicU8 = AtomicU8::new(HdrMode::Auto as u8);
+
+pub fn set_hdr_mode(mode: HdrMode) {
+    HDR_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+pub fn hdr_mode() -> HdrMode {
+    match HDR_MODE.load(Ordering::Relaxed) {
+        0 => HdrMode::Auto,
+        1 => HdrMode::Always,
+        _ => HdrMode::Never,
+    }
+}
+
+/// ImageIO 的 HDR 解码选项：允许浮点像素，并让 ImageIO 合成 gain map 到 HDR。
+/// Never 时返回 None，保持原有 SDR 解码路径。
+fn hdr_decode_options() -> Option<CFRetained<CFDictionary>> {
+    match hdr_mode() {
+        HdrMode::Never => None,
+        HdrMode::Auto | HdrMode::Always => {
+            let yes = CFBoolean::new(true);
+            Some(options(&[
+                (unsafe { &kCGImageSourceShouldAllowFloat }, yes.as_ref()),
+                (unsafe { &kCGImageSourceDecodeToHDR }, yes.as_ref()),
+            ]))
+        }
+    }
+}
+
+/// 图像是否处于扩展动态范围（扩展色彩空间或浮点像素分量）。
+pub fn is_extended_range(image: &CFRetained<CGImage>) -> bool {
+    CGImage::color_space(Some(image)).is_some_and(|s| s.uses_extended_range())
+        || CGImage::bitmap_info(Some(image)).contains(CGBitmapInfo(CGImageComponentInfo::Float.0))
+}
+
+/// 创建与动态范围匹配的位图上下文：HDR 走 32-bit 浮点 + 扩展范围 sRGB，
+/// 保留 >1.0 的高光；SDR 沿用 8-bit DeviceRGB 上下文。
+fn bitmap_context(width: usize, height: usize, hdr: bool) -> Option<CFRetained<CGContext>> {
+    let (space, bpc, bpr, info) = if hdr {
+        // CGColorSpaceCreateExtended 对 DeviceRGB 在部分 macOS 版本返回空，
+        // 按名称创建扩展范围 sRGB 更可靠。
+        let space = CGColorSpace::with_name(Some(unsafe { &kCGColorSpaceExtendedSRGB }))
+            .or_else(|| CGColorSpace::new_device_rgb()?.extended())?;
+        let info = CGImageAlphaInfo::PremultipliedLast.0 | CGImageComponentInfo::Float.0;
+        (space, 32, width.max(1) * 16, info)
+    } else {
+        (
+            CGColorSpace::new_device_rgb()?,
+            8,
+            width.max(1) * 4,
+            CGImageAlphaInfo::PremultipliedLast.0,
+        )
+    };
+    unsafe {
+        CGBitmapContextCreate(
+            std::ptr::null_mut(),
+            width.max(1),
+            height.max(1),
+            bpc,
+            bpr,
+            Some(&space),
+            info,
+        )
+    }
 }
 
 fn get_str(dict: &CfMap, key: &CFString) -> Option<String> {
@@ -434,6 +505,10 @@ pub fn read_metadata(path: &Path) -> Result<ImageInfo> {
             &kCGImageAuxiliaryDataTypeHDRGainMap
         })
         .is_some()
+            || CGImageSourceCopyAuxiliaryDataInfoAtIndex(&source, 0, unsafe {
+                &kCGImageAuxiliaryDataTypeISOGainMap
+            })
+            .is_some()
     };
 
     Ok(info)
@@ -451,20 +526,34 @@ pub fn load_image(path: &Path) -> Result<DecodedImage> {
             path.display()
         )));
     }
-    let raw = unsafe { source.image_at_index(0, None) }
-        .ok_or_else(|| PicasaError::ImageDecode(format!("解码失败：{}", path.display())))?;
-    // CGImageSource 返回的是传感器原始像素，不会应用 EXIF/HEIC 方向；
-    // 方向非 1 时走全尺寸缩略图路径一次性转正，避免显示被旋转 90° 或宽高错位。
-    let image = if source_orientation(&source, 0) != 1 {
-        let (rw, rh) = image_size(&raw);
-        thumbnail_from_source(&source, rw.max(rh)).unwrap_or(raw)
-    } else {
-        raw
+    let hdr_requested = hdr_mode() != HdrMode::Never;
+    let decode_oriented = |hdr: bool| -> Option<CFRetained<CGImage>> {
+        let opts = if hdr { hdr_decode_options() } else { None };
+        let raw = unsafe { source.image_at_index(0, opts.as_deref()) }?;
+        // CGImageSource 返回的是传感器原始像素，不会应用 EXIF/HEIC 方向；
+        // 方向非 1 时走全尺寸缩略图路径一次性转正，避免显示被旋转 90° 或宽高错位。
+        if source_orientation(&source, 0) != 1 {
+            let (rw, rh) = image_size(&raw);
+            thumbnail_from_source_opts(&source, rw.max(rh), false, hdr).or(Some(raw))
+        } else {
+            Some(raw)
+        }
     };
+    let image = decode_oriented(hdr_requested)
+        .ok_or_else(|| PicasaError::ImageDecode(format!("解码失败：{}", path.display())))?;
     let info = read_metadata(path)?;
+    // Auto 模式：仅当图像确实含 HDR 数据（gain map 或扩展色彩空间/浮点像素）时保留 HDR 解码；
+    // 普通 SDR 图回退到 8-bit 路径，避免无谓的浮点开销与色彩偏移。
+    let is_hdr = is_extended_range(&image) || info.hdr;
+    let use_hdr = hdr_requested && (hdr_mode() == HdrMode::Always || is_hdr);
+    let image = if !use_hdr && hdr_requested {
+        decode_oriented(false).unwrap_or(image)
+    } else {
+        image
+    };
     let (width, height) = image_size(&image);
     let (display, detail_px) = match display_proxy_max_pixel(width, height) {
-        Some(max_px) => match thumbnail_from_source(&source, max_px) {
+        Some(max_px) => match thumbnail_from_source_opts(&source, max_px, false, use_hdr) {
             Some(proxy) => (proxy, detail_proxy_max_pixel(width, height)),
             None => (image.clone(), None),
         },
@@ -485,6 +574,7 @@ fn thumbnail_from_source_opts(
     source: &CGImageSource,
     max_pixel: usize,
     prefer_embedded: bool,
+    hdr: bool,
 ) -> Option<CFRetained<CGImage>> {
     let max_num = CFNumber::new_isize(max_pixel as isize);
     let yes = CFBoolean::new(true);
@@ -510,13 +600,17 @@ fn thumbnail_from_source_opts(
             unsafe { &kCGImageSourceCreateThumbnailFromImageAlways },
             yes.as_ref(),
         ));
+        if hdr {
+            pairs.push((unsafe { &kCGImageSourceShouldAllowFloat }, yes.as_ref()));
+            pairs.push((unsafe { &kCGImageSourceDecodeToHDR }, yes.as_ref()));
+        }
     }
     let opts = options(&pairs);
     unsafe { source.thumbnail_at_index(0, Some(&opts)) }
 }
 
 fn thumbnail_from_source(source: &CGImageSource, max_pixel: usize) -> Option<CFRetained<CGImage>> {
-    thumbnail_from_source_opts(source, max_pixel, false)
+    thumbnail_from_source_opts(source, max_pixel, false, hdr_mode() != HdrMode::Never)
 }
 
 /// 快速缩略图路径：优先读取图片内嵌缩略图，没有内嵌时才从原图生成。
@@ -524,7 +618,7 @@ fn fast_thumbnail_from_source(
     source: &CGImageSource,
     max_pixel: usize,
 ) -> Option<CFRetained<CGImage>> {
-    thumbnail_from_source_opts(source, max_pixel, true)
+    thumbnail_from_source_opts(source, max_pixel, true, false)
 }
 
 /// 将任意 CGImage 降采样到指定最大边长（可后台线程执行）；失败时返回原图引用。
@@ -535,22 +629,10 @@ pub fn downsample_image(image: &CFRetained<CGImage>, max_px: usize) -> CFRetaine
     if scale >= 0.999 {
         return image.clone();
     }
-    let Some(space) = CGColorSpace::new_device_rgb() else {
-        return image.clone();
-    };
     let out_w = ((width as f64 * scale).round() as usize).max(1);
     let out_h = ((height as f64 * scale).round() as usize).max(1);
-    let Some(ctx) = (unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            out_w,
-            out_h,
-            8,
-            out_w * 4,
-            Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }) else {
+    let hdr = is_extended_range(image) || hdr_mode() == HdrMode::Always;
+    let Some(ctx) = bitmap_context(out_w, out_h, hdr) else {
         return image.clone();
     };
     unsafe {
@@ -625,32 +707,23 @@ pub fn render_viewport_patch(
     if w < 0.5 || h < 0.5 {
         return None;
     }
-    let rect = CGRect::new(CGPoint::new(x, y), CGSize::new(w, h));
-    let crop = unsafe { CGImage::with_image_in_rect(Some(full), rect) }?;
     let out_w = out_w.max(1);
     let out_h = out_h.max(1);
-    let space = CGColorSpace::new_device_rgb()?;
-    let ctx = unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            out_w,
-            out_h,
-            8,
-            out_w * 4,
-            Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }?;
+    let hdr = is_extended_range(full) || hdr_mode() == HdrMode::Always;
+    let ctx = bitmap_context(out_w, out_h, hdr)?;
+    // 不用 CGImageCreateWithImageInRect：浮点/扩展范围子图的绘制在 CoreGraphics 上可能失败，
+    // 直接通过目标矩形变换把原图的指定区域绘制到输出上下文，SDR 与 HDR 都稳定。
+    let scale_x = out_w as f64 / w;
+    let scale_y = out_h as f64 / h;
+    // source 是左上原点像素坐标，CoreGraphics 的绘制矩形使用左下原点。
+    let cg_y = fh - y - h;
+    let draw_rect = CGRect::new(
+        CGPoint::new(-x * scale_x, -cg_y * scale_y),
+        CGSize::new(fw * scale_x, fh * scale_y),
+    );
     unsafe {
         CGContext::set_interpolation_quality(Some(&ctx), CGInterpolationQuality::High);
-        CGContext::draw_image(
-            Some(&ctx),
-            CGRect::new(
-                CGPoint::new(0.0, 0.0),
-                CGSize::new(out_w as f64, out_h as f64),
-            ),
-            Some(&crop),
-        );
+        CGContext::draw_image(Some(&ctx), draw_rect, Some(full));
         CGBitmapContextCreateImage(Some(&ctx))
     }
 }
@@ -748,20 +821,8 @@ pub fn export_image(
 pub fn materialize_image(image: &CFRetained<CGImage>) -> CFRetained<CGImage> {
     let (width, height) = image_size(image);
     let (w, h) = (width.max(1), height.max(1));
-    let Some(space) = CGColorSpace::new_device_rgb() else {
-        return image.clone();
-    };
-    let Some(ctx) = (unsafe {
-        CGBitmapContextCreate(
-            std::ptr::null_mut(),
-            w,
-            h,
-            8,
-            w * 4,
-            Some(&space),
-            CGImageAlphaInfo::PremultipliedLast.0,
-        )
-    }) else {
+    let hdr = is_extended_range(image) || hdr_mode() == HdrMode::Always;
+    let Some(ctx) = bitmap_context(w, h, hdr) else {
         return image.clone();
     };
     unsafe {
@@ -1664,6 +1725,15 @@ pub fn image_size(image: &CGImage) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_bitmap_context_preserves_extended_range() {
+        let ctx = bitmap_context(4, 4, true).expect("HDR 位图上下文应可用");
+        let image = CGBitmapContextCreateImage(Some(&ctx)).expect("位图应可生成");
+        assert_eq!(CGImage::bits_per_component(Some(&image)), 32);
+        assert_eq!(CGImage::width(Some(&image)), 4);
+        assert!(is_extended_range(&image));
+    }
 
     #[test]
     fn browsable_images_exclude_document_formats() {

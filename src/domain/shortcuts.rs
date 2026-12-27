@@ -187,7 +187,7 @@ pub fn default_shortcuts() -> Vec<(Action, &'static str)> {
         (ToggleThumbnails, "T"),
         (ToggleHints, "H"),
         (ToggleTagsView, "Shift+T"),
-        (ToggleChrome, "Alt+Z"),
+        (ToggleChrome, "Option+Z"),
         (OpenSettings, "Cmd+,"),
         (ShowInfo, "I"),
         (CopyImage, "Cmd+C"),

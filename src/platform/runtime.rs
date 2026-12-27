@@ -12,24 +12,27 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
     NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate, NSAutoresizingMaskOptions,
     NSBackingStoreType, NSButton, NSCellImagePosition, NSColor, NSControl, NSControlStateValueOn,
-    NSCursor, NSEvent, NSEventModifierFlags, NSFloatingWindowLevel, NSFontWeightSemibold,
-    NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenuItem, NSPanel, NSPopUpButton,
-    NSScreen, NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSCursor, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession,
+    NSDraggingSource, NSEvent, NSEventModifierFlags, NSEventPhase, NSFloatingWindowLevel,
+    NSFontWeightSemibold, NSGraphicsContext, NSImage, NSImageSymbolConfiguration, NSMenu,
+    NSMenuItem, NSPanel, NSPasteboardItem, NSPasteboardTypeFileURL, NSPopUpButton, NSScreen,
+    NSScrollView, NSSlider, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
     NSViewBoundsDidChangeNotification, NSWindow, NSWindowDelegate, NSWindowOrderingMode,
     NSWindowStyleMask,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{
-    MainThreadMarker, NSData, NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol,
-    NSPoint, NSRect, NSSize, NSString, NSTimer,
+    MainThreadMarker, NSArray, NSData, NSNotification, NSNotificationCenter, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
 };
 
 use crate::config::{
-    DisplayUnit, DoubleClickAction, DragAction, HdrMode, ImageBackground, Language, OpenMode,
-    Preferences, Theme, WheelBase, WindowGeometry, ZoomQuality,
+    DisplayUnit, DoubleClickAction, DragAction, FileChangePolicy, HdrMode, ImageBackground,
+    Language, OpenMode, Preferences, Theme, WheelBase, WindowGeometry, ZoomQuality,
 };
 use crate::domain::edit::{
     CropDrag, EditState, ExportFormat, ExportOptions, crop_to_view, grip_at, is_full_crop,
@@ -43,7 +46,7 @@ use crate::error::PicasaError;
 use crate::platform::async_tasks::{self, Payload, TaskQueue};
 use crate::platform::menu::{Command, context_menu, setup_main_menu};
 use crate::platform::state::{Runtime, SharedRuntime, ViewportPatch};
-use crate::platform::{clipboard, dialog, fs, imageio, security, vision};
+use crate::platform::{clipboard, dialog, fs, hotkey, imageio, security, vision};
 use crate::ui::about::{build_about_window, build_shortcuts_window};
 use crate::ui::crop::{build_crop_bar, cursor_for_grip, draw_crop_overlay};
 use crate::ui::hints::build_hints;
@@ -84,10 +87,30 @@ const PIN_CLOSE_SIZE: f64 = 20.0;
 /// 「拷贝对象」光影扫描动画总时长（秒）。
 const SUBJECT_SHIMMER_SECS: f64 = 0.85;
 
+/// 罗技滚动增强：Logi Options+ 驱动常把滚轮映射为偏小的精细增量或离散刻度，
+/// 分别放大到等效像素增量；物理滚轮翻页做节流，避免飞轮一次滚过数十张。
+const SCROLL_ENHANCE_PRECISE_GAIN: f64 = 12.0;
+const SCROLL_ENHANCE_TICK_GAIN: f64 = 10.0;
+const SCROLL_ENHANCE_PAGE_INTERVAL: Duration = Duration::from_millis(180);
+
+/// 平滑滚动：每帧消费的剩余增量比例、结束阈值、翻页累积阈值与冷却时间。
+const SMOOTH_SCROLL_EASE: f64 = 0.35;
+const SMOOTH_SCROLL_EPS: f64 = 0.02;
+const SMOOTH_PAGE_THRESHOLD: f64 = 12.0;
+const SMOOTH_PAGE_INTERVAL: Duration = Duration::from_millis(120);
+
 /// 裁剪调节柄的可点击半径、边条带宽度（视图点）与选区最小显示边长（视图点）。
 const CROP_GRIP_HIT_RADIUS: f64 = 28.0;
 const CROP_EDGE_HIT_BAND: f64 = 9.0;
 const CROP_MIN_VIEW_SIZE: f64 = 48.0;
+
+/// 解析「仅显示格式 / 排除格式」文本域：逗号、空格、分号或顿号分隔，忽略前导点与大小写。
+fn parse_extension_list(s: &str) -> Vec<String> {
+    s.split([',', ' ', ';', '、', '\t', '\n'])
+        .map(|p| p.trim().trim_start_matches('.').to_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect()
+}
 
 /// 细节代理（长边 `max_long` 像素）对应的宽高。
 fn tier_dims(iw: f64, ih: f64, max_long: usize) -> (f64, f64) {
@@ -157,10 +180,52 @@ struct AppDelegateIvars {
     shimmer_view: RefCell<Option<Retained<ShimmerView>>>,
     shimmer_timer: RefCell<Option<Retained<NSTimer>>>,
     shimmer_started: Cell<Option<Instant>>,
+    /// 全屏闲置后自动隐藏光标的计时器与当前隐藏状态。
+    cursor_hide_timer: RefCell<Option<Retained<NSTimer>>>,
+    cursor_hidden: Cell<bool>,
+    /// 是否通过系统 openFiles 收到过文件（用于避免 Pin 模式多建空看图窗口）。
+    did_receive_open_files: Cell<bool>,
+}
+
+/// 长按放大前的视图缩放快照，用于松手恢复；path 用于防止切图后误恢复旧布局。
+struct LongPressSnapshot {
+    path: Option<PathBuf>,
+    zoom_override: Option<ZoomMode>,
+    free_zoom: Option<f64>,
+    image: Rect,
 }
 
 struct ContentViewIvars {
     runtime: SharedRuntime,
+    /// 左键长按放大到原图：一次性计时器、光标锚点 (x, y, u, v)、已触发标记与缩放快照。
+    long_press_timer: RefCell<Option<Retained<NSTimer>>>,
+    long_press_context: Cell<Option<(f64, f64, f64, f64)>>,
+    long_press_active: Cell<bool>,
+    long_press_saved: RefCell<Option<LongPressSnapshot>>,
+    /// 滚动增强下物理滚轮翻页的节流时间点。
+    last_wheel_page: Cell<Option<Instant>>,
+    /// 平滑滚动：待插值的增量与驱动计时器、翻页累积量与冷却时间点。
+    smooth: RefCell<Option<SmoothScroll>>,
+    smooth_timer: RefCell<Option<Retained<NSTimer>>>,
+    page_accum: Cell<f64>,
+    last_smooth_page: Cell<Option<Instant>>,
+    /// 挂起的「单击切换界面」：延迟到系统双击间隔后执行，给双击动作让路。
+    click_timer: RefCell<Option<Retained<NSTimer>>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SmoothKind {
+    Zoom,
+    Pan,
+}
+
+#[derive(Clone, Copy)]
+struct SmoothScroll {
+    kind: SmoothKind,
+    dx: f64,
+    dy: f64,
+    anchor: (f64, f64),
+    sensitivity: f64,
 }
 
 struct PinViewIvars {
@@ -192,7 +257,15 @@ define_class!(
                 .unwrap()
                 .downcast::<NSApplication>()
                 .unwrap();
-            app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+            let hide_dock = self.ivars().runtime.borrow().prefs.hide_dock_icon;
+            app.setActivationPolicy(if hide_dock {
+                NSApplicationActivationPolicy::Accessory
+            } else {
+                NSApplicationActivationPolicy::Regular
+            });
+            self.apply_theme();
+            imageio::set_hdr_mode(self.ivars().runtime.borrow().prefs.hdr_mode);
+            self.apply_global_hotkey();
             let icon_data = unsafe {
                 NSData::initWithBytes_length(
                     NSData::alloc(),
@@ -207,10 +280,12 @@ define_class!(
             app.activateIgnoringOtherApps(true);
 
             setup_main_menu(self);
+            self.apply_ai_menu_state();
             self.start_fs_timer();
 
             let args = LAUNCH_ARGS.get().cloned().unwrap_or_default();
-            let pin = LAUNCH_PIN.get().copied().unwrap_or(false);
+            let explicit_pin = LAUNCH_PIN.get().copied().unwrap_or(false);
+            let default_pin = self.ivars().runtime.borrow().prefs.open_mode == OpenMode::Pin;
             if args.is_empty() {
                 // 直接启动：侧栏与信息面板沿用上次保存的开关状态（首次默认开启），
                 // 窗口恢复上次位置与大小。
@@ -226,7 +301,13 @@ define_class!(
                 // 文件由 `application:openFiles:` 在 `applicationDidFinishLaunching:` 之前送达，
                 // 此时预览窗口已经创建。这里不能再创建第二个窗口，否则会出现一实一空两个重叠窗口，
                 // 空窗口的缩略图栏位置留白，且需要点两次关闭按钮才能退出。
-                if self.ivars().runtime.borrow().window.is_none() {
+                // 打开方式为「钉在桌面」且已通过 openFiles 钉出图片时，不再创建空的看图窗口。
+                let opened_as_pin = self.ivars().did_receive_open_files.get()
+                    && default_pin
+                    && !self.ivars().runtime.borrow().pins.is_empty();
+                if opened_as_pin {
+                    // 仅保留贴图窗口。
+                } else if self.ivars().runtime.borrow().window.is_none() {
                     let rect = self.initial_window_rect();
                     self.create_viewer_window(mtm, rect);
                 } else {
@@ -238,14 +319,39 @@ define_class!(
                 for (i, arg) in args.iter().enumerate() {
                     let path = PathBuf::from(arg);
                     let first = i == 0;
-                    self.open_path(&path, pin && first, mtm);
+                    // 显式 -p/--pin 仅对第一个生效；「打开方式=钉在桌面」对所有传入图片生效。
+                    self.open_path(&path, (explicit_pin && first) || default_pin, mtm);
                 }
+            }
+            if self.ivars().runtime.borrow().prefs.show_launch_guide {
+                let prefs = self.ivars().runtime.borrow().prefs.clone();
+                let guide = crate::ui::about::build_launch_guide(&prefs, self);
+                self.ivars().auxiliary_windows.borrow_mut().push(guide);
             }
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
-            self.ivars().runtime.borrow().force_save_prefs();
+            let clear_thumb_cache = {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                if rt.prefs.clear_history_on_exit {
+                    rt.prefs.recent_files.clear();
+                    rt.prefs.recent_folders.clear();
+                    rt.prefs_dirty.set(true);
+                }
+                rt.force_save_prefs();
+                rt.prefs.clear_thumb_cache_on_exit
+            };
+            if clear_thumb_cache {
+                self.ivars().thumb_cache.borrow_mut().clear();
+                self.ivars().pending_thumbs.borrow_mut().clear();
+                if let Some(home) = std::env::var_os("HOME") {
+                    let dir = PathBuf::from(home).join("Library/Caches/picasa/thumbnails");
+                    if dir.is_dir() {
+                        let _ = std::fs::remove_dir_all(&dir);
+                    }
+                }
+            }
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -256,15 +362,19 @@ define_class!(
         #[unsafe(method(application:openFile:))]
         fn open_file(&self, _sender: &NSApplication, filename: &NSString) -> bool {
             let mtm = self.mtm();
-            self.open_path(&PathBuf::from(filename.to_string()), false, mtm);
+            self.ivars().did_receive_open_files.set(true);
+            let as_pin = self.ivars().runtime.borrow().prefs.open_mode == OpenMode::Pin;
+            self.open_path(&PathBuf::from(filename.to_string()), as_pin, mtm);
             true
         }
 
         #[unsafe(method(application:openFiles:))]
         fn open_files(&self, _sender: &NSApplication, filenames: &objc2_foundation::NSArray<NSString>) {
             let mtm = self.mtm();
+            self.ivars().did_receive_open_files.set(true);
+            let as_pin = self.ivars().runtime.borrow().prefs.open_mode == OpenMode::Pin;
             for s in filenames.iter() {
-                self.open_path(&PathBuf::from(s.to_string()), false, mtm);
+                self.open_path(&PathBuf::from(s.to_string()), as_pin, mtm);
             }
         }
     }
@@ -279,6 +389,7 @@ define_class!(
                 return;
             };
             let frame = win.frame();
+            self.handle_cursor_activity();
             let screen = win
                 .screen()
                 .map(|s| s.visibleFrame())
@@ -319,7 +430,10 @@ define_class!(
     }
 
     impl PicasaAppDelegate {
-
+        #[unsafe(method(hideCursorIfIdle:))]
+        fn hide_cursor_if_idle(&self, _timer: &NSTimer) {
+            self.hide_cursor_now();
+        }
 
         #[unsafe(method(menuAction:))]
         fn menu_action(&self, sender: &AnyObject) {
@@ -466,10 +580,28 @@ define_class!(
         fn fs_changed_tick(&self, _timer: &AnyObject) {
             // 后台任务结果先落地，再处理文件系统变动。
             self.task_tick();
-            let mut rt = self.ivars().runtime.borrow_mut();
-            if !rt.fs_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
-                return;
+            // 全局贴图热键：Carbon 回调只置标志，由主线程派发命令。
+            if hotkey::take_pending() {
+                self.handle_command(Command::OpenPin);
             }
+            let policy = {
+                let rt = self.ivars().runtime.borrow();
+                if !rt.fs_changed.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                    return;
+                }
+                rt.prefs.file_change_policy
+            };
+            // Ask 要弹模态框，不能持有 runtime 的 borrow，否则事件循环重入会冲突。
+            match policy {
+                FileChangePolicy::Ignore => return,
+                FileChangePolicy::Ask => {
+                    if !dialog::confirm_reload() {
+                        return;
+                    }
+                }
+                FileChangePolicy::AutoReload => {}
+            }
+            let mut rt = self.ivars().runtime.borrow_mut();
             // 裁剪是模态会话：目录扫描会重建集合并触发后台重新解码，而解码结果
             // 落地时 reset_for_new_image() 会清掉 crop_active，让用户感觉「被取消」。
             // 因此把变动延后到退出裁剪后再处理（定时器 0.12s 后自动重试）。
@@ -511,6 +643,146 @@ define_class!(
 );
 
 impl PicasaAppDelegate {
+    /// 按当前偏好注册全局贴图热键（失败时静默降级为无全局快捷键）。
+    fn apply_global_hotkey(&self) {
+        let combo = self
+            .ivars()
+            .runtime
+            .borrow()
+            .prefs
+            .global_pin_shortcut
+            .clone();
+        hotkey::register(&combo);
+    }
+
+    /// 按当前 HdrMode 刷新主画布的 EDR layer 输出。
+    fn apply_edr_to_viewer(&self) {
+        let view = self
+            .ivars()
+            .runtime
+            .borrow()
+            .window
+            .as_ref()
+            .and_then(|w| w.contentView())
+            .and_then(|v| v.downcast::<PicasaContentView>().ok());
+        if let Some(view) = view {
+            view.apply_edr();
+        }
+    }
+
+    /// 切换 HdrMode 后按新解码选项重新解码当前文件，保留缩放/平移。
+    fn reload_current_for_hdr(&self) {
+        let Some(path) = self
+            .ivars()
+            .runtime
+            .borrow()
+            .collection
+            .current_path()
+            .map(|p| p.to_path_buf())
+        else {
+            return;
+        };
+        match imageio::load_image(&path) {
+            Ok(decoded) => {
+                self.ivars()
+                    .runtime
+                    .borrow_mut()
+                    .replace_decoded_keep_view(decoded);
+            }
+            Err(e) => self.ivars().runtime.borrow_mut().last_error = Some(e.to_string()),
+        }
+        self.reapply_layout();
+        self.redraw();
+        self.refresh_overlays();
+    }
+
+    /// 按当前主题应用系统外观（Light=Aqua、Dark=DarkAqua、Glass=VibrantDark）。
+    fn apply_theme(&self) {
+        let theme = self.ivars().runtime.borrow().prefs.theme;
+        let name = unsafe {
+            match theme {
+                Theme::Light => NSAppearanceNameAqua,
+                Theme::Dark => NSAppearanceNameDarkAqua,
+                Theme::Glass => NSAppearanceNameVibrantDark,
+            }
+        };
+        if let Some(appearance) = NSAppearance::appearanceNamed(name) {
+            NSApplication::sharedApplication(self.mtm()).setAppearance(Some(&appearance));
+        }
+    }
+
+    /// 按 AI 开关刷新主菜单中「文字识别」与「拷贝对象」的可用状态。
+    fn apply_ai_menu_state(&self) {
+        let (ocr, subject) = {
+            let rt = self.ivars().runtime.borrow();
+            (rt.prefs.ocr_enabled, rt.prefs.subject_lift_enabled)
+        };
+        fn sync_menu(menu: &NSMenu, ocr: bool, subject: bool) {
+            for item in menu.itemArray().iter() {
+                match Command::from_tag(item.tag()) {
+                    Some(Command::LiveTextCopy) => item.setEnabled(ocr),
+                    Some(Command::CopySubject) => item.setEnabled(subject),
+                    _ => {}
+                }
+                if let Some(sub) = item.submenu() {
+                    sync_menu(&sub, ocr, subject);
+                }
+            }
+        }
+        if let Some(main) = NSApplication::sharedApplication(self.mtm()).mainMenu() {
+            sync_menu(&main, ocr, subject);
+        }
+    }
+
+    /// 全屏鼠标活动：恢复光标并重置闲置隐藏计时器。
+    fn handle_cursor_activity(&self) {
+        let (enabled, fullscreen) = {
+            let rt = self.ivars().runtime.borrow();
+            let fullscreen = rt
+                .window
+                .as_ref()
+                .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen));
+            (rt.prefs.cursor_auto_hide_fullscreen, fullscreen)
+        };
+        if self.ivars().cursor_hidden.replace(false) {
+            NSCursor::unhide();
+        }
+        if let Some(timer) = self.ivars().cursor_hide_timer.borrow_mut().take() {
+            unsafe { timer.invalidate() };
+        }
+        if enabled && fullscreen {
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    2.0,
+                    self,
+                    objc2::sel!(hideCursorIfIdle:),
+                    None,
+                    false,
+                )
+            };
+            *self.ivars().cursor_hide_timer.borrow_mut() = Some(timer);
+        }
+    }
+
+    /// 闲置定时器到期：全屏且开关开启时隐藏光标。
+    fn hide_cursor_now(&self) {
+        if self.ivars().cursor_hidden.get() {
+            return;
+        }
+        let (enabled, fullscreen) = {
+            let rt = self.ivars().runtime.borrow();
+            let fullscreen = rt
+                .window
+                .as_ref()
+                .is_some_and(|w| w.styleMask().contains(NSWindowStyleMask::FullScreen));
+            (rt.prefs.cursor_auto_hide_fullscreen, fullscreen)
+        };
+        if enabled && fullscreen {
+            NSCursor::hide();
+            self.ivars().cursor_hidden.set(true);
+        }
+    }
+
     fn new(mtm: MainThreadMarker, runtime: SharedRuntime) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(AppDelegateIvars {
             runtime,
@@ -550,6 +822,9 @@ impl PicasaAppDelegate {
             shimmer_view: RefCell::new(None),
             shimmer_timer: RefCell::new(None),
             shimmer_started: Cell::new(None),
+            cursor_hide_timer: RefCell::new(None),
+            cursor_hidden: Cell::new(false),
+            did_receive_open_files: Cell::new(false),
         });
         unsafe { msg_send![super(this), init] }
     }
@@ -671,6 +946,9 @@ impl PicasaAppDelegate {
 
     /// 只为底部缩略图栏当前可见（含预取边距）的按钮登记后台缩略图任务。
     fn schedule_visible_media_thumbs(&self) {
+        if !self.ivars().runtime.borrow().prefs.generate_thumbnails {
+            return;
+        }
         let Some(scroll) = self.ivars().media_scroll.borrow().clone() else {
             return;
         };
@@ -1558,6 +1836,9 @@ impl PicasaAppDelegate {
 
     /// 提交一批缩略图生成任务，已在途或已缓存的键会去重。
     fn schedule_thumbnails(&self, keys: Vec<ThumbKey>) {
+        if !self.ivars().runtime.borrow().prefs.generate_thumbnails {
+            return;
+        }
         let cache = self.ivars().thumb_cache.borrow();
         let mut pending = self.ivars().pending_thumbs.borrow_mut();
         let fresh: Vec<ThumbKey> = keys
@@ -1959,7 +2240,18 @@ impl PicasaAppDelegate {
         // 幻灯片播放时进入沉浸演示：隐藏侧栏/信息面板/缩略图/工具栏与提示。
         // 裁剪编辑时隐藏侧栏/信息面板/缩略图栏，使图片与四角调节柄占据完整画布。
         let sidebar_visible = sidebar_visible && !slideshow_active && !crop_active;
+        // 关闭「自动隐藏标题栏与工具条」时，chrome 常驻显示，单击画布不再切换。
+        let chrome_visible = if prefs.auto_hide_chrome {
+            chrome_visible
+        } else {
+            true
+        };
         let toolbar_visible = chrome_visible && prefs.show_toolbar && !slideshow_active;
+        if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
+            win.setTitlebarAppearsTransparent(
+                !prefs.fixed_titlebar && !chrome_visible && !slideshow_active,
+            );
+        }
         let panel_visible = (info_visible || prefs.tags_panel_visible)
             && info.is_some()
             && !slideshow_active
@@ -2043,6 +2335,7 @@ impl PicasaAppDelegate {
             info.finder_tags.hash(&mut hasher);
             info_visible.hash(&mut hasher);
             prefs.tags_panel_visible.hash(&mut hasher);
+            prefs.display_unit.hash(&mut hasher);
             h.to_bits().hash(&mut hasher);
             top_inset.to_bits().hash(&mut hasher);
             let sig = hasher.finish();
@@ -2114,6 +2407,7 @@ impl PicasaAppDelegate {
                 info: info_visible,
                 tags: prefs.tags_panel_visible,
                 thumbnails: prefs.show_bottom_thumbnails,
+                ocr_button: prefs.show_ocr_button && prefs.ocr_enabled,
                 playing: slideshow_active,
                 cropping: crop_active,
             };
@@ -2125,6 +2419,7 @@ impl PicasaAppDelegate {
             state.info.hash(&mut hasher);
             state.tags.hash(&mut hasher);
             state.thumbnails.hash(&mut hasher);
+            state.ocr_button.hash(&mut hasher);
             state.playing.hash(&mut hasher);
             state.cropping.hash(&mut hasher);
             let sig = hasher.finish();
@@ -2191,6 +2486,7 @@ impl PicasaAppDelegate {
         let mut hasher = DefaultHasher::new();
         hints_enabled.hash(&mut hasher);
         lang.hash(&mut hasher);
+        prefs.display_unit.hash(&mut hasher);
         let hints_sig = hasher.finish();
         if hints_enabled {
             if hints_sig != self.ivars().hints_sig.get()
@@ -3131,7 +3427,12 @@ impl PicasaAppDelegate {
                 self.redraw();
             }
             Command::Fullscreen => {
-                if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
+                // `toggleFullScreen:` 会同步回调 `windowDidResize:`，后者需要
+                // `runtime.borrow_mut()`。必须先 clone 窗口并结束借用，否则
+                // `if let` 的 scrutinee 临时 Ref 会活到语句体结束，触发 RefCell
+                // 重入 panic（跨 ObjC 回调边界会 abort，表现为全屏即闪退）。
+                let win = self.ivars().runtime.borrow().window.clone();
+                if let Some(win) = win {
                     win.toggleFullScreen(None);
                 }
             }
@@ -3377,6 +3678,10 @@ impl PicasaAppDelegate {
                 }
             }
             Command::CopySubject => {
+                if !self.ivars().runtime.borrow().prefs.subject_lift_enabled {
+                    self.set_status("主体抠取已在偏好设置中关闭");
+                    return;
+                }
                 let img = self
                     .ivars()
                     .runtime
@@ -3400,6 +3705,10 @@ impl PicasaAppDelegate {
                 }
             }
             Command::LiveTextCopy => {
+                if !self.ivars().runtime.borrow().prefs.ocr_enabled {
+                    self.set_status("文字识别已在偏好设置中关闭");
+                    return;
+                }
                 let img = self
                     .ivars()
                     .runtime
@@ -3429,12 +3738,8 @@ impl PicasaAppDelegate {
             Command::RandomPage => self.advance_and_decode(|rt| {
                 rt.collection.random_page();
             }),
-            Command::Next => self.advance_and_decode(|rt| {
-                rt.collection.next();
-            }),
-            Command::Previous => self.advance_and_decode(|rt| {
-                rt.collection.previous();
-            }),
+            Command::Next => self.advance_and_decode(|rt| rt.step_collection(true)),
+            Command::Previous => self.advance_and_decode(|rt| rt.step_collection(false)),
             Command::First => self.advance_and_decode(|rt| {
                 rt.collection.first();
             }),
@@ -3518,10 +3823,26 @@ impl PicasaAppDelegate {
                 }
             }
             Command::PermissionsOk => {
-                let mut rt = self.ivars().runtime.borrow_mut();
-                rt.prefs.show_launch_guide = false;
-                rt.prefs.full_disk_access = security::has_full_disk_access();
-                rt.save_prefs();
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    rt.prefs.show_launch_guide = false;
+                    rt.prefs.full_disk_access = security::has_full_disk_access();
+                    rt.save_prefs();
+                }
+                // 点击「完成」后关闭引导窗口，避免它继续遮挡主窗口。
+                let mut aux = self.ivars().auxiliary_windows.borrow_mut();
+                aux.retain(|win| {
+                    let is_guide = win.contentView().is_some_and(|content| {
+                        content.subviews().iter().any(|view| {
+                            view.downcast_ref::<NSButton>()
+                                .is_some_and(|btn| btn.tag() == Command::PermissionsOk.tag())
+                        })
+                    });
+                    if is_guide {
+                        win.close();
+                    }
+                    !is_guide
+                });
             }
             Command::ZoomModeCycle => {
                 let screen = self.screen_rect();
@@ -3564,14 +3885,25 @@ impl PicasaAppDelegate {
                     HdrMode::Always => HdrMode::Never,
                     HdrMode::Never => HdrMode::Auto,
                 };
+                imageio::set_hdr_mode(rt.prefs.hdr_mode);
                 rt.save_prefs();
+                drop(rt);
+                self.apply_edr_to_viewer();
+                self.reload_current_for_hdr();
+                self.show_hints();
             }
             Command::ResetConfig => {
                 match Preferences::reset(&self.ivars().runtime.borrow().config_path.clone()) {
                     Ok(prefs) => {
                         let mut rt = self.ivars().runtime.borrow_mut();
                         rt.prefs = prefs;
+                        imageio::set_hdr_mode(rt.prefs.hdr_mode);
                         drop(rt);
+                        self.apply_theme();
+                        self.apply_global_hotkey();
+                        self.apply_edr_to_viewer();
+                        self.apply_ai_menu_state();
+                        self.reload_current_for_hdr();
                         self.reapply_layout();
                         self.refresh_overlays();
                         self.redraw();
@@ -3604,6 +3936,13 @@ impl PicasaAppDelegate {
                 .map(|b| b.state() == NSControlStateValueOn)
         };
         let slider = || sender.downcast_ref::<NSSlider>().map(|s| s.doubleValue());
+        let text = || {
+            sender
+                .downcast_ref::<NSTextField>()
+                .map(|f| f.stringValue().to_string())
+        };
+        // 错误弹框必须放到 runtime 借用释放之后，否则模态事件循环重入会 panic。
+        let mut invalid_hotkey = false;
         {
             let mut rt = self.ivars().runtime.borrow_mut();
             match control {
@@ -3618,7 +3957,7 @@ impl PicasaAppDelegate {
                 }
                 SettingControl::Theme => {
                     if let Some(i) = popup_idx() {
-                        rt.prefs.theme = [Theme::Dark, Theme::Light, Theme::Glass][i.min(2)];
+                        rt.prefs.theme = [Theme::Light, Theme::Dark, Theme::Glass][i.min(2)];
                     }
                 }
                 SettingControl::OpenMode => {
@@ -3664,6 +4003,7 @@ impl PicasaAppDelegate {
                     if let Some(i) = popup_idx() {
                         rt.prefs.hdr_mode =
                             [HdrMode::Auto, HdrMode::Always, HdrMode::Never][i.min(2)];
+                        imageio::set_hdr_mode(rt.prefs.hdr_mode);
                     }
                 }
                 SettingControl::ZoomQuality => {
@@ -3844,6 +4184,91 @@ impl PicasaAppDelegate {
                         rt.prefs.cursor_auto_hide_fullscreen = v;
                     }
                 }
+                SettingControl::SortAscending => {
+                    if let Some(i) = popup_idx() {
+                        let key = rt.prefs.sort_key;
+                        rt.set_sort(key, i == 0);
+                    }
+                }
+                SettingControl::FormatFilter | SettingControl::ExcludedExtensions => {
+                    if let Some(s) = text() {
+                        let list = parse_extension_list(&s);
+                        if control == SettingControl::FormatFilter {
+                            rt.prefs.format_filter = list;
+                        } else {
+                            rt.prefs.excluded_extensions = list;
+                        }
+                        rt.apply_filter_from_prefs();
+                    }
+                }
+                SettingControl::ColorTagFilter => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.color_tag_filter = (i > 0 && i <= 7).then_some(i as u8);
+                        rt.apply_filter_from_prefs();
+                    }
+                }
+                SettingControl::SlideshowRandom => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.slideshow_random = v;
+                    }
+                }
+                SettingControl::SlideshowLoop => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.slideshow_loop = v;
+                    }
+                }
+                SettingControl::ShowToolbar => {
+                    if let Some(v) = checkbox() {
+                        rt.prefs.show_toolbar = v;
+                    }
+                }
+                SettingControl::DoubleClickZoomFactor => {
+                    if let Some(v) = slider() {
+                        rt.prefs.double_click_zoom_factor = v;
+                    }
+                }
+                SettingControl::FileChangePolicy => {
+                    if let Some(i) = popup_idx() {
+                        rt.prefs.file_change_policy = [
+                            FileChangePolicy::AutoReload,
+                            FileChangePolicy::Ask,
+                            FileChangePolicy::Ignore,
+                        ][i.min(2)];
+                    }
+                }
+                SettingControl::GlobalPinShortcut => {
+                    if let Some(s) = text() {
+                        let combo = s.trim().to_owned();
+                        if hotkey::register(&combo) {
+                            rt.prefs.global_pin_shortcut = combo;
+                        } else {
+                            invalid_hotkey = true;
+                        }
+                    }
+                }
+                SettingControl::PinTextFont => {
+                    if let Some(s) = text() {
+                        let font = s.trim().to_owned();
+                        if !font.is_empty() {
+                            rt.prefs.pin_text_font = font;
+                        }
+                    }
+                }
+                SettingControl::PinTextFontSize => {
+                    if let Some(v) = slider() {
+                        rt.prefs.pin_text_font_size = v;
+                    }
+                }
+                SettingControl::PinTextMargin => {
+                    if let Some(v) = slider() {
+                        rt.prefs.pin_text_margin = v;
+                    }
+                }
+                SettingControl::PinTextMaxWidth => {
+                    if let Some(v) = slider() {
+                        rt.prefs.pin_text_max_width = v;
+                    }
+                }
             }
             if matches!(control, SettingControl::ZoomMode) {
                 rt.zoom_override = None;
@@ -3852,11 +4277,50 @@ impl PicasaAppDelegate {
             }
             rt.save_prefs();
         }
+        if invalid_hotkey {
+            dialog::show_error("快捷键注册失败：请使用「修饰键+字母」形式且未被系统占用");
+        }
+        if matches!(control, SettingControl::Theme) {
+            self.apply_theme();
+        }
+        if matches!(control, SettingControl::HdrMode) {
+            self.apply_edr_to_viewer();
+            self.reload_current_for_hdr();
+        }
+        if matches!(control, SettingControl::CursorAutoHide) {
+            self.handle_cursor_activity();
+        }
+        if matches!(control, SettingControl::GenerateThumbnails) {
+            if self.ivars().runtime.borrow().prefs.generate_thumbnails {
+                self.schedule_visible_media_thumbs();
+            } else {
+                self.ivars().pending_thumbs.borrow_mut().clear();
+            }
+        }
         if matches!(
             control,
-            SettingControl::ShowBottomThumbnails | SettingControl::ThumbSize
+            SettingControl::OcrEnabled
+                | SettingControl::ShowOcrButton
+                | SettingControl::SubjectLift
+        ) {
+            self.apply_ai_menu_state();
+        }
+        if matches!(
+            control,
+            SettingControl::ShowBottomThumbnails
+                | SettingControl::ThumbSize
+                | SettingControl::ShowToolbar
         ) {
             self.reapply_layout();
+        }
+        if matches!(
+            control,
+            SettingControl::SortAscending
+                | SettingControl::FormatFilter
+                | SettingControl::ExcludedExtensions
+                | SettingControl::ColorTagFilter
+        ) {
+            self.request_decode();
         }
         self.redraw();
         self.refresh_overlays();
@@ -3869,14 +4333,170 @@ impl PicasaAppDelegate {
 }
 
 impl PicasaContentView {
+    /// 按 HdrMode 启用或关闭主画布 backing layer 的 EDR 内容输出。
+    fn apply_edr(&self) {
+        let mode = self.ivars().runtime.borrow().prefs.hdr_mode;
+        self.setWantsLayer(true);
+        if let Some(layer) = self.layer() {
+            #[allow(deprecated)]
+            layer.setWantsExtendedDynamicRangeContent(mode != HdrMode::Never);
+        }
+    }
+
+    /// 清空平滑滚动队列与翻页累积量。
+    fn cancel_smooth_scroll(&self) {
+        if let Some(timer) = self.ivars().smooth_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        *self.ivars().smooth.borrow_mut() = None;
+        self.ivars().page_accum.set(0.0);
+    }
+
+    /// 将滚轮增量入队，由 60Hz 计时器按指数阻尼逐帧消费。
+    fn enqueue_smooth_scroll(
+        &self,
+        kind: SmoothKind,
+        dx: f64,
+        dy: f64,
+        anchor: (f64, f64),
+        sensitivity: f64,
+    ) {
+        {
+            let mut pending = self.ivars().smooth.borrow_mut();
+            match pending.as_mut() {
+                Some(cur) if cur.kind == kind => {
+                    cur.dx += dx;
+                    cur.dy += dy;
+                    cur.anchor = anchor;
+                    cur.sensitivity = sensitivity;
+                }
+                _ => {
+                    *pending = Some(SmoothScroll {
+                        kind,
+                        dx,
+                        dy,
+                        anchor,
+                        sensitivity,
+                    });
+                }
+            }
+        }
+        if self.ivars().smooth_timer.borrow().is_none() {
+            let timer = unsafe {
+                NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                    1.0 / 60.0,
+                    self,
+                    objc2::sel!(smoothScrollTick:),
+                    None,
+                    true,
+                )
+            };
+            *self.ivars().smooth_timer.borrow_mut() = Some(timer);
+        }
+    }
+
+    /// 取消挂起的「单击切换界面」动作（双击的第二次按下会取消第一次的单击）。
+    fn cancel_pending_click(&self) {
+        if let Some(timer) = self.ivars().click_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    /// 单击动作延后到系统双击判定窗口之后，避免双击动作被第一次单击抢先。
+    fn schedule_single_click(&self) {
+        self.cancel_pending_click();
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                NSEvent::doubleClickInterval(),
+                self,
+                objc2::sel!(singleClickAction:),
+                None,
+                false,
+            )
+        };
+        *self.ivars().click_timer.borrow_mut() = Some(timer);
+    }
+
+    /// 取消尚未触发的长按放大计时器，不影响已触发的临时原图放大。
+    fn cancel_long_press(&self) {
+        if let Some(timer) = self.ivars().long_press_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        self.ivars().long_press_context.set(None);
+    }
+
+    /// 结束长按放大并恢复缩放前的布局；若期间切图则只恢复缩放模式，不套用旧布局。
+    /// 返回是否确实处于长按放大状态。
+    fn end_long_press(&self) -> bool {
+        self.cancel_long_press();
+        let active = self.ivars().long_press_active.replace(false);
+        let saved = self.ivars().long_press_saved.borrow_mut().take();
+        if !active {
+            return false;
+        }
+        if let Some(snapshot) = saved {
+            let mut rt = self.ivars().runtime.borrow_mut();
+            let same_image = rt.collection.current_path().map(|p| p.to_path_buf()) == snapshot.path;
+            rt.zoom_override = snapshot.zoom_override;
+            rt.free_zoom = snapshot.free_zoom;
+            if same_image {
+                rt.layout.image = snapshot.image;
+                rt.clamp_pan();
+            }
+            rt.needs_redraw = true;
+        }
+        self.setNeedsDisplay(true);
+        self.notify_viewport_changed();
+        self.notify_hints();
+        true
+    }
+
+    /// 以当前图片文件 URL 启动原生拖拽会话（拖到 Finder / 其他应用即复制文件）。
+    fn start_file_drag(&self, path: &Path, frame: Rect, event: &NSEvent) {
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+        let Some(url_str) = url.absoluteString() else {
+            return;
+        };
+        let pasteboard_item = NSPasteboardItem::new();
+        unsafe { pasteboard_item.setString_forType(&url_str, &NSPasteboardTypeFileURL) };
+        let drag_item = NSDraggingItem::initWithPasteboardWriter(
+            NSDraggingItem::alloc(),
+            ProtocolObject::from_ref(&*pasteboard_item),
+        );
+        drag_item.setDraggingFrame(NSRect::new(
+            NSPoint::new(frame.x, frame.y),
+            NSSize::new(frame.width.max(24.0), frame.height.max(24.0)),
+        ));
+        let items = NSArray::from_slice(&[drag_item.as_ref()]);
+        let _ = self.beginDraggingSessionWithItems_event_source(
+            &items,
+            event,
+            ProtocolObject::from_ref(self),
+        );
+    }
+
     #[allow(non_snake_case)]
     fn initWithFrame(
         this: objc2::rc::Allocated<Self>,
         frame: NSRect,
         runtime: SharedRuntime,
     ) -> Retained<Self> {
-        let this = this.set_ivars(ContentViewIvars { runtime });
+        let this = this.set_ivars(ContentViewIvars {
+            runtime,
+            long_press_timer: RefCell::new(None),
+            long_press_context: Cell::new(None),
+            long_press_active: Cell::new(false),
+            long_press_saved: RefCell::new(None),
+            last_wheel_page: Cell::new(None),
+            smooth: RefCell::new(None),
+            smooth_timer: RefCell::new(None),
+            page_accum: Cell::new(0.0),
+            last_smooth_page: Cell::new(None),
+            click_timer: RefCell::new(None),
+        });
         let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        // HDR 渲染需要 layer-backed 视图与 EDR 内容输出。
+        this.apply_edr();
         // 裁剪模式需要跟踪鼠标移动以切换光标（四角/四边缩放、选区移动、平移）。
         let options = NSTrackingAreaOptions::MouseMoved
             | NSTrackingAreaOptions::MouseEnteredAndExited
@@ -4000,6 +4620,101 @@ define_class!(
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             true
+        }
+
+        /// 单击延迟到期且未出现第二次按下：切换界面显隐（工具栏等）。
+        #[unsafe(method(singleClickAction:))]
+        fn single_click_action(&self, _timer: &NSTimer) {
+            *self.ivars().click_timer.borrow_mut() = None;
+            if !self.ivars().runtime.borrow().prefs.auto_hide_chrome {
+                return;
+            }
+            {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                rt.chrome_visible = !rt.chrome_visible;
+            }
+            if let Some(delegate) = self
+                .window()
+                .and_then(|w| w.delegate())
+                .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+            {
+                delegate.refresh_overlays();
+            }
+        }
+
+        /// 左键长按计时器回调：临时以光标下的图像点为锚放大到 1:1 原图。
+        #[unsafe(method(longPressActualSize:))]
+        fn long_press_actual_size(&self, _timer: &NSTimer) {
+            *self.ivars().long_press_timer.borrow_mut() = None;
+            let Some((ax, ay, u, v)) = self.ivars().long_press_context.get() else {
+                return;
+            };
+            self.ivars().long_press_context.set(None);
+            let anchor = (ax, ay);
+            let backing = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+            let mut rt = self.ivars().runtime.borrow_mut();
+            if rt.crop_active || rt.slideshow_active || rt.decoded.is_none() {
+                return;
+            }
+            *self.ivars().long_press_saved.borrow_mut() = Some(LongPressSnapshot {
+                path: rt.collection.current_path().map(|p| p.to_path_buf()),
+                zoom_override: rt.zoom_override,
+                free_zoom: rt.free_zoom,
+                image: rt.layout.image,
+            });
+            rt.set_zoom_override(ZoomMode::ActualSize, backing);
+            let img = rt.layout.image;
+            rt.layout.image.x = anchor.0 - u * img.width;
+            rt.layout.image.y = anchor.1 - v * img.height;
+            rt.clamp_pan();
+            rt.needs_redraw = true;
+            // 放大后继续拖动可在原图下平移查看。
+            rt.drag_pan_image = true;
+            self.ivars().long_press_active.set(true);
+            drop(rt);
+            self.setNeedsDisplay(true);
+            self.notify_viewport_changed();
+            self.notify_hints();
+        }
+
+        /// 平滑滚动逐帧回调：按指数阻尼消费累积的缩放/平移增量。
+        #[unsafe(method(smoothScrollTick:))]
+        fn smooth_scroll_tick(&self, _timer: &NSTimer) {
+            let Some(s) = *self.ivars().smooth.borrow() else {
+                return;
+            };
+            let step_dx = s.dx * SMOOTH_SCROLL_EASE;
+            let step_dy = s.dy * SMOOTH_SCROLL_EASE;
+            let done = (s.dx - step_dx).abs() < SMOOTH_SCROLL_EPS
+                && (s.dy - step_dy).abs() < SMOOTH_SCROLL_EPS;
+            if done {
+                self.cancel_smooth_scroll();
+            } else if let Some(cur) = self.ivars().smooth.borrow_mut().as_mut() {
+                cur.dx -= step_dx;
+                cur.dy -= step_dy;
+            }
+            let abort = {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                if rt.slideshow_active || rt.crop_active || rt.decoded.is_none() {
+                    true
+                } else {
+                    if s.kind == SmoothKind::Zoom {
+                        let factor = (1.0 + step_dy * 0.002 * s.sensitivity).clamp(0.2, 8.0);
+                        rt.zoom_by(factor, s.anchor);
+                    }
+                    false
+                }
+            };
+            if abort {
+                self.cancel_smooth_scroll();
+                return;
+            }
+            if s.kind == SmoothKind::Pan {
+                self.pan_viewport(step_dx, -step_dy);
+            }
+            self.setNeedsDisplay(true);
+            self.notify_viewport_changed();
+            self.notify_hints();
         }
 
         #[unsafe(method(drawRect:))]
@@ -4266,9 +4981,22 @@ define_class!(
             let flags = event.modifierFlags();
             let cmd = flags.contains(NSEventModifierFlags::Command);
             let alt = flags.contains(NSEventModifierFlags::Option);
-            let dy = event.scrollingDeltaY();
-            let dx = event.scrollingDeltaX();
-            let mut rt = self.ivars().runtime.borrow_mut();
+            let (mut dy, mut dx) = (event.scrollingDeltaY(), event.scrollingDeltaX());
+            let rt = self.ivars().runtime.borrow_mut();
+            // 物理滚轮（鼠标）的 phase 与 momentumPhase 均为 None；触控板滚动带相位，
+            // 因此「滑动增强」只作用于罗技等鼠标滚轮，不干扰触控板惯性滚动。
+            let enhance = rt.prefs.scroll_enhance
+                && event.phase() == NSEventPhase::None
+                && event.momentumPhase() == NSEventPhase::None;
+            if enhance {
+                let gain = if event.hasPreciseScrollingDeltas() {
+                    SCROLL_ENHANCE_PRECISE_GAIN
+                } else {
+                    SCROLL_ENHANCE_TICK_GAIN
+                };
+                dy *= gain;
+                dx *= gain;
+            }
             let loc = event.locationInWindow();
             let h = self.bounds().size.height;
             let lx = loc.x - rt.canvas_left;
@@ -4289,16 +5017,26 @@ define_class!(
             } else {
                 rt.prefs.wheel_base
             };
+            let sensitivity = rt.prefs.zoom_sensitivity;
+            // 平滑滚动：把缩放/平移增量入队做指数阻尼插值；系统已在做触控板惯性滚动时不二次插值。
+            let smooth = rt.prefs.scroll_smoothing
+                && !cropping
+                && event.momentumPhase() == NSEventPhase::None;
+            drop(rt);
             if action == WheelBase::Pan {
                 // 滚轮「图片内移动」/ ⌥ + 滚轮：走统一的画布平移入口，遵守“自然滚动”偏好。
-                let scale = if event.hasPreciseScrollingDeltas() {
+                let scale = if enhance || event.hasPreciseScrollingDeltas() {
                     1.0
                 } else {
                     40.0
                 };
                 let (px, py) = (dx * scale, dy * scale);
-                drop(rt);
-                self.pan_viewport(px, py);
+                if smooth {
+                    self.enqueue_smooth_scroll(SmoothKind::Pan, px, py, anchor, 1.0);
+                } else {
+                    self.cancel_smooth_scroll();
+                    self.pan_viewport(px, py);
+                }
                 if cropping {
                     self.update_crop_cursor(event.locationInWindow());
                 }
@@ -4306,18 +5044,56 @@ define_class!(
             }
             match action {
                 WheelBase::Zoom => {
-                    let factor = (1.0 + dy * 0.002 * rt.prefs.zoom_sensitivity).clamp(0.2, 8.0);
-                    rt.zoom_by(factor, anchor);
+                    if smooth {
+                        self.enqueue_smooth_scroll(SmoothKind::Zoom, dx, dy, anchor, sensitivity);
+                    } else {
+                        self.cancel_smooth_scroll();
+                        let factor = (1.0 + dy * 0.002 * sensitivity).clamp(0.2, 8.0);
+                        self.ivars().runtime.borrow_mut().zoom_by(factor, anchor);
+                    }
                 }
                 WheelBase::Page => {
-                    let delta = (-dy + dx).abs();
-                    if delta > 8.0 {
-                        let _ = if dy + dx >= 0.0 { rt.previous() } else { rt.next() };
+                    let signed = -dy + dx;
+                    let forward = dy + dx < 0.0;
+                    let now = Instant::now();
+                    if smooth {
+                        // 累积滚轮增量到阈值才翻页，方向反转立即重置，避免一次轻滚连翻多张。
+                        let prev = self.ivars().page_accum.get();
+                        let accum = if prev.signum() != 0.0 && prev.signum() != signed.signum() {
+                            signed
+                        } else {
+                            prev + signed
+                        };
+                        let cooldown_ok = self.ivars().last_smooth_page.get().is_none_or(|t| {
+                            now.duration_since(t) >= SMOOTH_PAGE_INTERVAL
+                        });
+                        if accum.abs() >= SMOOTH_PAGE_THRESHOLD && cooldown_ok {
+                            self.ivars().page_accum.set(0.0);
+                            self.ivars().last_smooth_page.set(Some(now));
+                            self.ivars().runtime.borrow_mut().step_collection(forward);
+                        } else {
+                            self.ivars().page_accum.set(accum);
+                        }
+                    } else {
+                        self.ivars().page_accum.set(0.0);
+                        if signed.abs() > 8.0 {
+                            let throttled = enhance
+                                && self
+                                    .ivars()
+                                    .last_wheel_page
+                                    .get()
+                                    .is_some_and(|t| now.duration_since(t) < SCROLL_ENHANCE_PAGE_INTERVAL);
+                            if !throttled {
+                                self.ivars().runtime.borrow_mut().step_collection(forward);
+                                if enhance {
+                                    self.ivars().last_wheel_page.set(Some(now));
+                                }
+                            }
+                        }
                     }
                 }
                 WheelBase::Pan => {}
             }
-            drop(rt);
             self.setNeedsDisplay(true);
             self.notify_viewport_changed();
             self.notify_hints();
@@ -4328,6 +5104,7 @@ define_class!(
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
+            self.end_long_press();
             {
                 let rt = self.ivars().runtime.borrow();
                 if rt.slideshow_active || rt.crop_active {
@@ -4342,7 +5119,7 @@ define_class!(
             else {
                 return;
             };
-            let menu = context_menu(&delegate);
+            let menu = context_menu(&delegate, &delegate.ivars().runtime.borrow().prefs);
             // popUpMenu 的坐标相对 `inView`，需把窗口坐标转成本视图坐标。
             let point = self.convertPoint_fromView(event.locationInWindow(), None);
             menu.popUpMenuPositioningItem_atLocation_inView(None, point, Some(self));
@@ -4352,6 +5129,21 @@ define_class!(
         fn mouse_down(&self, event: &NSEvent) {
             if self.ivars().runtime.borrow().slideshow_active {
                 return;
+            }
+            // 双击的第二次按下取消第一次单击挂起的界面切换，让双击动作独立生效。
+            // 「无操作」不应吞掉普通单击，此时保留挂起的单击动作。
+            let has_double_click_action = self.ivars().runtime.borrow().prefs.double_click_action
+                != DoubleClickAction::None;
+            if event.clickCount() >= 2 && has_double_click_action {
+                self.cancel_pending_click();
+            }
+            // 点击画布即终止残留的平滑滚动动量。
+            self.cancel_smooth_scroll();
+            // 上一次长按放大尚未松手就再次按下：先恢复缩放再处理本次点击。
+            if self.ivars().long_press_active.get() {
+                self.end_long_press();
+            } else {
+                self.cancel_long_press();
             }
             let loc = event.locationInWindow();
             let backing = self.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
@@ -4432,25 +5224,53 @@ define_class!(
             let img = rt.layout.image;
             let ly = h - loc.y;
             // 落在图片上：本次拖拽走与 ⌥ + 滚轮相同的平移逻辑；空白处仍按设置移动窗口。
-            rt.drag_pan_image = rt.decoded.is_some()
+            let inside_image = rt.decoded.is_some()
                 && lx >= img.x
                 && lx <= img.x + img.width
                 && ly >= img.y
                 && ly <= img.y + img.height;
+            rt.drag_pan_image = inside_image && rt.prefs.drag_action != DragAction::CopyImage;
             rt.drag_start = Some((lx, loc.y));
             rt.drag_moved = false;
             rt.drag_distance = 0.0;
+            // 左键长按放大到原图：仅单击、落在图片内时启动一次性计时器。
+            if event.clickCount() == 1 && rt.prefs.long_press_zoom && inside_image {
+                let u = ((lx - img.x) / img.width.max(1.0)).clamp(0.0, 1.0);
+                let v = ((ly - img.y) / img.height.max(1.0)).clamp(0.0, 1.0);
+                self.ivars()
+                    .long_press_context
+                    .set(Some((lx, ly, u, v)));
+                let timer = unsafe {
+                    NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                        0.38,
+                        self,
+                        objc2::sel!(longPressActualSize:),
+                        None,
+                        false,
+                    )
+                };
+                *self.ivars().long_press_timer.borrow_mut() = Some(timer);
+            }
             if event.clickCount() == 2 {
-                match rt.prefs.double_click_action {
-                    DoubleClickAction::ZoomToggle => {
-                        if rt.zoom_toggle_saved.take().is_some() {
-                            rt.set_zoom_override(ZoomMode::FitWindow, backing);
-                        } else {
-                            rt.zoom_toggle_saved = Some(rt.layout.image);
-                            let factor = rt.prefs.double_click_zoom_factor;
-                            rt.zoom_by(factor, (lx, h - loc.y));
-                        }
+                let action = rt.prefs.double_click_action;
+                if action == DoubleClickAction::ZoomToggle {
+                    if rt.zoom_toggle_saved.take().is_some() {
+                        rt.set_zoom_override(ZoomMode::FitWindow, backing);
+                    } else {
+                        rt.zoom_toggle_saved = Some(rt.layout.image);
+                        let factor = rt.prefs.double_click_zoom_factor;
+                        rt.zoom_by(factor, (lx, h - loc.y));
                     }
+                }
+                // 双击动作已在按下时处理，抬起时不再作为单击切换界面。
+                rt.drag_start = None;
+                rt.drag_pan_image = false;
+                rt.drag_moved = false;
+                drop(rt);
+                // `toggleFullScreen:` / `close` 会同步触发窗口回调
+                // （`windowDidResize:` 需要 `runtime.borrow_mut()`），必须在
+                // 借用释放之后调用，避免 RefCell 重入 panic。
+                match action {
                     DoubleClickAction::Fullscreen => {
                         if let Some(win) = self.window() {
                             win.toggleFullScreen(None);
@@ -4461,13 +5281,8 @@ define_class!(
                             win.close();
                         }
                     }
-                    DoubleClickAction::None => {}
+                    _ => {}
                 }
-                // 双击动作已在按下时处理，抬起时不再作为单击切换界面。
-                rt.drag_start = None;
-                rt.drag_pan_image = false;
-                rt.drag_moved = false;
-                drop(rt);
                 self.notify_viewport_changed();
                 self.notify_hints();
             }
@@ -4566,6 +5381,21 @@ define_class!(
             if rt.drag_distance > 2.0 {
                 rt.drag_moved = true;
             }
+            // 拖动超过阈值说明用户是要平移/拖文件，取消尚未触发的长按放大。
+            if rt.drag_distance > 6.0 && !self.ivars().long_press_active.get() {
+                self.cancel_long_press();
+            }
+            if rt.prefs.drag_action == DragAction::CopyImage
+                && !self.ivars().long_press_active.get()
+                && rt.drag_distance > 6.0
+                && let Some(path) = rt.collection.current_path()
+            {
+                let frame = rt.layout.image;
+                rt.drag_start = None;
+                drop(rt);
+                self.start_file_drag(&path, frame, event);
+                return;
+            }
             if rt.drag_pan_image {
                 // 在预览图片上拖拽：与 ⌥ + 滚轮「图片内移动」共用同一平移逻辑，内容跟随鼠标。
                 drop(rt);
@@ -4584,9 +5414,13 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
+            let was_long_press = self.end_long_press();
             let mut rt = self.ivars().runtime.borrow_mut();
-            // 只有“按下后未发生拖动”的单击才切换界面，拖拽平移不再误触工具栏显隐。
-            let was_click = rt.drag_start.is_some() && !rt.drag_moved && !rt.crop_active;
+            // 只有“按下后未发生拖动”的单击才切换界面；拖拽平移与长按放大都不误触工具栏显隐。
+            let was_click = rt.drag_start.is_some()
+                && !rt.drag_moved
+                && !rt.crop_active
+                && !was_long_press;
             rt.drag_start = None;
             rt.drag_pan_image = false;
             rt.drag_moved = false;
@@ -4603,18 +5437,10 @@ define_class!(
                 return;
             }
             drop(rt);
-            if was_click {
-                {
-                    let mut rt = self.ivars().runtime.borrow_mut();
-                    rt.chrome_visible = !rt.chrome_visible;
-                }
-                if let Some(delegate) = self
-                    .window()
-                    .and_then(|w| w.delegate())
-                    .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
-                {
-                    delegate.refresh_overlays();
-                }
+            let auto_hide_chrome = self.ivars().runtime.borrow().prefs.auto_hide_chrome;
+            if was_click && auto_hide_chrome {
+                // 延迟执行：若在系统双击间隔内出现第二次按下，会被 cancel_pending_click 取消。
+                self.schedule_single_click();
             }
             self.notify_viewport_changed();
             self.notify_hints();
@@ -4624,6 +5450,13 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             self.update_crop_cursor(event.locationInWindow());
+            if let Some(delegate) = self
+                .window()
+                .and_then(|w| w.delegate())
+                .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+            {
+                delegate.handle_cursor_activity();
+            }
         }
 
         #[unsafe(method(mouseEntered:))]
@@ -4633,11 +5466,14 @@ define_class!(
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
+            // 指针移出画布后可能收不到 mouseUp，直接结束长按放大并恢复缩放。
+            self.end_long_press();
             NSCursor::arrowCursor().set();
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
+            self.end_long_press();
             {
                 let rt = self.ivars().runtime.borrow();
                 if rt.crop_active || rt.slideshow_active {
@@ -4650,8 +5486,8 @@ define_class!(
             {
                 let mut rt = self.ivars().runtime.borrow_mut();
                 match event.buttonNumber() {
-                    3 => { let _ = rt.previous(); }
-                    4 => { let _ = rt.next(); }
+                    3 => rt.step_collection(false),
+                    4 => rt.step_collection(true),
                     _ => {}
                 }
             }
@@ -4706,13 +5542,24 @@ define_class!(
             }
             let mut rt = self.ivars().runtime.borrow_mut();
             if dx > 0.0 {
-                let _ = rt.previous();
+                rt.step_collection(false);
             } else if dx < 0.0 {
-                let _ = rt.next();
+                rt.step_collection(true);
             }
             drop(rt);
             self.setNeedsDisplay(true);
             self.notify_hints();
+        }
+    }
+
+    unsafe impl NSDraggingSource for PicasaContentView {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn dragging_session_source_operation_mask_for_dragging_context(
+            &self,
+            _session: &NSDraggingSession,
+            _context: NSDraggingContext,
+        ) -> NSDragOperation {
+            NSDragOperation::Copy
         }
     }
 );
@@ -5197,5 +6044,14 @@ mod tests {
         assert_eq!(key_name("", 121), "PageDown");
         assert_eq!(key_name("\u{1b}", 53), "Esc");
         assert_eq!(key_name("g", 5), "g");
+    }
+
+    #[test]
+    fn extension_list_parses_mixed_separators() {
+        assert_eq!(
+            parse_extension_list("JPG, .png; HEIC  、gif"),
+            vec!["jpg", "png", "heic", "gif"]
+        );
+        assert!(parse_extension_list("  , ; 、").is_empty());
     }
 }

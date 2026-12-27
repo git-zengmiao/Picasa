@@ -5,14 +5,14 @@ use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSButton, NSCellImagePosition, NSColor, NSFont, NSFontWeightMedium, NSFontWeightSemibold,
-    NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSScrollView, NSScrollerStyle,
+    NSImage, NSImageSymbolConfiguration, NSLineBreakMode, NSScreen, NSScrollView, NSScrollerStyle,
     NSTextField, NSView,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDate, NSDateFormatter, NSPoint, NSRect, NSSize, NSString,
 };
 
-use crate::config::{Language, Preferences};
+use crate::config::{DisplayUnit, Language, Preferences};
 use crate::domain::image_info::{
     ColorTag, ImageInfo, format_aperture, format_coord, format_ev, format_exposure_time,
     format_file_size, format_focal_length, trim_number,
@@ -237,6 +237,22 @@ fn metering_label(v: u32, lang: Language) -> &'static str {
     }
 }
 
+/// 按显示单位格式化图片尺寸：Pixel 为原始像素，Point 按主屏缩放因子折算为屏幕点。
+pub fn format_dimensions(info: &ImageInfo, unit: DisplayUnit) -> String {
+    let scale = NSScreen::mainScreen(MainThreadMarker::new().unwrap())
+        .map(|s| s.backingScaleFactor())
+        .unwrap_or(1.0)
+        .max(1.0);
+    match unit {
+        DisplayUnit::Pixel => format!("{} × {} px", info.pixel_width, info.pixel_height),
+        DisplayUnit::Point => format!(
+            "{:.0} × {:.0} pt",
+            info.pixel_width as f64 / scale,
+            info.pixel_height as f64 / scale
+        ),
+    }
+}
+
 fn build_sections(info: &ImageInfo, prefs: &Preferences) -> Vec<Section> {
     let lang = prefs.language;
     let mut sections = Vec::new();
@@ -267,9 +283,13 @@ fn build_sections(info: &ImageInfo, prefs: &Preferences) -> Vec<Section> {
         tr(lang, "文件大小", "檔案大小", "File size").into(),
         format_file_size(info.file_size),
     ));
+    let dimensions_label = match prefs.display_unit {
+        DisplayUnit::Pixel => tr(lang, "像素尺寸", "像素尺寸", "Dimensions"),
+        DisplayUnit::Point => tr(lang, "显示尺寸", "顯示尺寸", "View size"),
+    };
     file_rows.push((
-        tr(lang, "像素尺寸", "像素尺寸", "Dimensions").into(),
-        format!("{} × {} px", info.pixel_width, info.pixel_height),
+        dimensions_label.into(),
+        format_dimensions(info, prefs.display_unit),
     ));
     file_rows.push((
         tr(lang, "总像素", "總像素", "Megapixels").into(),
