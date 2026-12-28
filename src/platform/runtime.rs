@@ -51,7 +51,7 @@ use crate::platform::state::{Runtime, SharedRuntime, ViewportPatch};
 use crate::platform::{clipboard, dialog, fs, hotkey, imageio, security, vision};
 use crate::ui::about::{build_about_window, build_shortcuts_window};
 use crate::ui::crop::{build_crop_bar, cursor_for_grip, draw_crop_overlay};
-use crate::ui::hints::build_hints;
+use crate::ui::hints::{build_hints, hints_height};
 use crate::ui::info_panel::{
     INFO_PANEL_WIDTH, TAG_ALL_BUTTON, TAG_BUTTON_BASE, TAG_CUSTOM_BASE, build_info_panel,
 };
@@ -160,6 +160,8 @@ struct AppDelegateIvars {
     hints_timer: RefCell<Option<Retained<NSTimer>>>,
     /// 最近一次画布交互时间，用于连续拖动/捏合时节流重置提示计时器。
     hints_last_activity: Cell<Option<Instant>>,
+    /// 提示卡片是否固定在右侧边栏底部（常驻显示，不参与淡入淡出）。
+    hints_docked: Cell<bool>,
     /// 底部缩略图栏滚动视图，用于键盘选中项滚动入视口。
     media_scroll: RefCell<Option<Retained<NSScrollView>>>,
     /// 滚动监听对象（clip view），重建浮层时移除通知。
@@ -601,6 +603,17 @@ define_class!(
 
         #[unsafe(method(hintsFadeTick:))]
         fn hints_fade_tick(&self, _timer: &AnyObject) {
+            // 固定在右侧边栏底部时保持常驻，取消任何遗留的淡出计时器。
+            if self.ivars().hints_docked.get() {
+                if let Some(timer) = self.ivars().hints_timer.borrow_mut().take() {
+                    timer.invalidate();
+                }
+                if let Some(view) = self.ivars().hints_view.borrow().as_ref() {
+                    view.setAlphaValue(1.0);
+                    view.setHidden(false);
+                }
+                return;
+            }
             let alpha = {
                 let mut rt = self.ivars().runtime.borrow_mut();
                 rt.hints_alpha = (rt.hints_alpha - 0.06).max(0.0);
@@ -835,6 +848,7 @@ impl PicasaAppDelegate {
             hints_sig: Cell::new(0),
             hints_timer: RefCell::new(None),
             hints_last_activity: Cell::new(None),
+            hints_docked: Cell::new(false),
             media_scroll: RefCell::new(None),
             media_clip: RefCell::new(None),
             media_dirty: Cell::new(false),
@@ -870,6 +884,10 @@ impl PicasaAppDelegate {
     /// 画布交互（点击、拖动、滚轮、捏合、快捷键）时短暂显示操作提示，
     /// 静止约 2.2 秒后逐步隐退；连续交互只节流重置计时器。
     fn show_hints(&self) {
+        // 右侧边栏开启时提示卡片常驻显示，无需交互触发与淡出计时。
+        if self.ivars().hints_docked.get() {
+            return;
+        }
         let enabled = {
             let rt = self.ivars().runtime.borrow();
             rt.prefs.show_hints && rt.hints_visible && rt.chrome_visible && rt.decoded.is_some()
@@ -2415,6 +2433,23 @@ impl PicasaAppDelegate {
         } else {
             12.0
         };
+        // 右侧边栏开启时，提示卡片固定到其底部并常驻显示；否则悬浮在画布左下角淡入淡出。
+        let hints_enabled = hints_visible
+            && prefs.show_hints
+            && chrome_visible
+            && !empty
+            && !slideshow_active
+            && !crop_active;
+        let docked_hints = hints_enabled && panel_visible;
+        let hints_h = if docked_hints {
+            hints_height(&prefs)
+        } else {
+            0.0
+        };
+        self.ivars().hints_docked.set(docked_hints);
+        if docked_hints && let Some(old) = self.ivars().hints_timer.borrow_mut().take() {
+            old.invalidate();
+        }
 
         // ---- 左侧边栏 ----
         if sidebar_visible {
@@ -2481,6 +2516,7 @@ impl PicasaAppDelegate {
             prefs.display_unit.hash(&mut hasher);
             h.to_bits().hash(&mut hasher);
             top_inset.to_bits().hash(&mut hasher);
+            hints_h.to_bits().hash(&mut hasher);
             let sig = hasher.finish();
             if sig != self.ivars().info_sig.get() || self.ivars().info_view.borrow().is_none() {
                 let panel = build_info_panel(
@@ -2490,6 +2526,7 @@ impl PicasaAppDelegate {
                     top_inset,
                     info_visible,
                     prefs.tags_panel_visible,
+                    hints_h,
                     self,
                 );
                 panel.setFrameOrigin(NSPoint::new(w - INFO_PANEL_WIDTH, 0.0));
@@ -2628,22 +2665,30 @@ impl PicasaAppDelegate {
         }
 
         // ---- 操作提示 ----
-        let hints_enabled = hints_visible
-            && prefs.show_hints
-            && chrome_visible
-            && !empty
-            && !slideshow_active
-            && !crop_active;
         let mut hasher = DefaultHasher::new();
         hints_enabled.hash(&mut hasher);
+        docked_hints.hash(&mut hasher);
         lang.hash(&mut hasher);
         prefs.display_unit.hash(&mut hasher);
+        prefs.wheel_base.hash(&mut hasher);
+        prefs.drag_action.hash(&mut hasher);
+        prefs.double_click_action.hash(&mut hasher);
+        prefs.global_pin_shortcut.hash(&mut hasher);
+        for action in [
+            Action::Previous,
+            Action::Next,
+            Action::ZoomIn,
+            Action::ZoomOut,
+            Action::CloseWindow,
+        ] {
+            prefs.shortcut(action).hash(&mut hasher);
+        }
         let hints_sig = hasher.finish();
         if hints_enabled {
             if hints_sig != self.ivars().hints_sig.get()
                 || self.ivars().hints_view.borrow().is_none()
             {
-                let hints = build_hints(&prefs);
+                let (hints, _) = build_hints(&prefs, docked_hints);
                 if let Some(old) = self.ivars().hints_view.borrow_mut().take() {
                     unsafe { old.removeFromSuperview() };
                 }
@@ -2652,9 +2697,18 @@ impl PicasaAppDelegate {
                 self.ivars().hints_sig.set(hints_sig);
             }
             if let Some(view) = self.ivars().hints_view.borrow().as_ref() {
-                view.setFrameOrigin(NSPoint::new(left + 12.0, bar_h + 12.0));
-                view.setAlphaValue(hints_alpha);
-                view.setHidden(hints_alpha <= 0.0);
+                if docked_hints {
+                    view.setFrame(NSRect::new(
+                        NSPoint::new(w - INFO_PANEL_WIDTH, 0.0),
+                        NSSize::new(INFO_PANEL_WIDTH, hints_h),
+                    ));
+                    view.setAlphaValue(1.0);
+                    view.setHidden(false);
+                } else {
+                    view.setFrameOrigin(NSPoint::new(left + 12.0, bar_h + 12.0));
+                    view.setAlphaValue(hints_alpha);
+                    view.setHidden(hints_alpha <= 0.0);
+                }
             }
         } else if let Some(old) = self.ivars().hints_view.borrow_mut().take() {
             unsafe { old.removeFromSuperview() };

@@ -574,6 +574,7 @@ pub fn build_info_panel(
     top_inset: f64,
     show_info: bool,
     show_tags: bool,
+    bottom_reserved: f64,
     target: &AnyObject,
 ) -> Retained<NSView> {
     let mtm = MainThreadMarker::new().unwrap();
@@ -667,7 +668,8 @@ pub fn build_info_panel(
     folder_label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
     root.addSubview(&folder_label);
 
-    let body_h = (height - top_inset - 70.0).max(40.0);
+    // 底部固定操作提示区预留高度，滚动内容从提示区上方开始，避免被遮挡。
+    let body_h = (height - top_inset - 70.0 - bottom_reserved).max(40.0);
     let sections = if show_info {
         build_sections(info, prefs)
     } else {
@@ -837,7 +839,10 @@ pub fn build_info_panel(
 
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, body_h)),
+        NSRect::new(
+            NSPoint::new(0.0, bottom_reserved),
+            NSSize::new(width, body_h),
+        ),
     );
     scroll.setHasVerticalScroller(true);
     scroll.setHasHorizontalScroller(false);
