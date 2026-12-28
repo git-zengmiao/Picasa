@@ -27,6 +27,8 @@ pub enum Payload {
         path: PathBuf,
         decoded: Box<SendDecoded>,
     },
+    /// 主图解码失败（文件损坏、格式不受支持等），携带源路径用于过期校验。
+    DecodeFailed { path: PathBuf, message: String },
     /// 后台生成的缩略图，size 为生成时请求的像素边长。
     Thumbnail {
         path: PathBuf,
@@ -159,7 +161,10 @@ pub fn decode_image(queue: &TaskQueue, path: PathBuf) {
                 path,
                 decoded: Box::new(SendDecoded(decoded)),
             }),
-            Err(e) => Err(format!("解码 {}: {e}", path.display())),
+            Err(e) => Ok(Payload::DecodeFailed {
+                message: e.to_string(),
+                path,
+            }),
         }]
     });
 }

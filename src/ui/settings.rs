@@ -307,6 +307,8 @@ fn page(mtm: MainThreadMarker) -> Retained<NSView> {
 }
 
 /// 构建偏好设置窗口。
+///
+/// 分页按用户心智模型归类：通用 / 看图 / 浏览与排序 / 鼠标与翻页 / 幻灯片 / 贴图与 AI。
 pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retained<NSWindow> {
     let mtm = MainThreadMarker::new().unwrap();
     let lang = prefs.language;
@@ -347,7 +349,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         NSRect::new(NSPoint::new(8.0, 8.0), NSSize::new(644.0, 474.0)),
     );
 
-    // 通用
+    // ---- 通用：语言/主题/启动与退出行为/权限与维护 ----
     let p = page(mtm);
     p.addSubview(&label(loc("语言", "語言", "Language"), 20.0, 400.0, 100.0));
     p.addSubview(&popup(
@@ -395,16 +397,16 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("显示启动引导界面", "顯示啟動引導介面", "Show Launch Guide"),
         prefs.show_launch_guide,
         20.0,
-        292.0,
-        240.0,
+        288.0,
+        260.0,
         target,
         SettingControl::ShowLaunchGuide,
     ));
     p.addSubview(&checkbox(
         loc("隐藏程序坞图标", "隱藏 Dock 圖示", "Hide Dock Icon"),
         prefs.hide_dock_icon,
-        20.0,
-        264.0,
+        300.0,
+        288.0,
         240.0,
         target,
         SettingControl::HideDockIcon,
@@ -417,8 +419,8 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.quit_on_last_window_close,
         20.0,
-        236.0,
-        260.0,
+        258.0,
+        280.0,
         target,
         SettingControl::QuitOnLastClose,
     ));
@@ -430,8 +432,8 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.clear_history_on_exit,
         20.0,
-        208.0,
-        260.0,
+        228.0,
+        280.0,
         target,
         SettingControl::ClearHistoryOnExit,
     ));
@@ -443,8 +445,8 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.clear_thumb_cache_on_exit,
         20.0,
-        180.0,
-        260.0,
+        198.0,
+        280.0,
         target,
         SettingControl::ClearThumbCacheOnExit,
     ));
@@ -456,7 +458,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         Command::GrantFullDisk,
         20.0,
-        128.0,
+        140.0,
         180.0,
         target,
     ));
@@ -464,7 +466,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("添加授权文件夹", "新增授權資料夾", "Add Authorized Folder"),
         Command::AddAuthorizedFolder,
         212.0,
-        128.0,
+        140.0,
         160.0,
         target,
     ));
@@ -476,7 +478,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         Command::SetDefaultApp,
         384.0,
-        128.0,
+        140.0,
         160.0,
         target,
     ));
@@ -484,7 +486,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("重置默认配置", "重置預設設定", "Reset Preferences"),
         Command::ResetConfig,
         20.0,
-        78.0,
+        92.0,
         140.0,
         target,
     ));
@@ -492,14 +494,14 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("快捷键列表", "快捷鍵列表", "Shortcut List"),
         Command::ShowShortcuts,
         172.0,
-        78.0,
+        92.0,
         120.0,
         target,
     ));
     let t = tab_item(loc("通用", "一般", "General"), &p);
     tabs.addTabViewItem(&t);
 
-    // 看图
+    // ---- 看图：缩放、HDR、显示与界面元素 ----
     let p = page(mtm);
     let zoom_labels: Vec<&str> = match lang {
         Language::SimplifiedChinese => ZoomMode::ALL.iter().map(|m| m.label_zh()).collect(),
@@ -607,7 +609,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.auto_hide_chrome,
         20.0,
-        220.0,
+        216.0,
         260.0,
         target,
         SettingControl::AutoHideChrome,
@@ -616,16 +618,25 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("固定标题栏", "固定標題列", "Fixed Titlebar"),
         prefs.fixed_titlebar,
         300.0,
-        220.0,
+        216.0,
         200.0,
         target,
         SettingControl::FixedTitlebar,
     ));
     p.addSubview(&checkbox(
+        loc("显示工具栏", "顯示工具列", "Show Toolbar"),
+        prefs.show_toolbar,
+        20.0,
+        188.0,
+        260.0,
+        target,
+        SettingControl::ShowToolbar,
+    ));
+    p.addSubview(&checkbox(
         loc("底部缩略图栏", "底部縮圖列", "Bottom Thumbnail Bar"),
         prefs.show_bottom_thumbnails,
-        20.0,
-        192.0,
+        300.0,
+        188.0,
         240.0,
         target,
         SettingControl::ShowBottomThumbnails,
@@ -633,17 +644,17 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
     p.addSubview(&checkbox(
         loc("生成缩略图", "產生縮圖", "Generate Thumbnails"),
         prefs.generate_thumbnails,
-        300.0,
-        192.0,
-        200.0,
+        20.0,
+        160.0,
+        240.0,
         target,
         SettingControl::GenerateThumbnails,
     ));
     p.addSubview(&checkbox(
         loc("显示操作提示", "顯示操作提示", "Show Hints"),
         prefs.show_hints,
-        20.0,
-        164.0,
+        300.0,
+        160.0,
         240.0,
         target,
         SettingControl::ShowHints,
@@ -655,16 +666,16 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
             "Hide Cursor in Fullscreen",
         ),
         prefs.cursor_auto_hide_fullscreen,
-        300.0,
-        164.0,
-        220.0,
+        20.0,
+        132.0,
+        240.0,
         target,
         SettingControl::CursorAutoHide,
     ));
     p.addSubview(&label(
         loc("缩略图尺寸", "縮圖尺寸", "Thumbnail Size"),
         20.0,
-        124.0,
+        90.0,
         140.0,
     ));
     p.addSubview(&slider(
@@ -672,7 +683,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         160.0,
         prefs.thumbnail_size,
         170.0,
-        122.0,
+        88.0,
         300.0,
         target,
         SettingControl::ThumbSize,
@@ -680,7 +691,163 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
     let t = tab_item(loc("看图", "看圖", "Viewing"), &p);
     tabs.addTabViewItem(&t);
 
-    // 鼠标 / 翻页
+    // ---- 浏览与排序：排序、筛选、翻页范围与文件变动 ----
+    let p = page(mtm);
+    p.addSubview(&label(
+        loc("排序方式", "排序方式", "Sort By"),
+        20.0,
+        400.0,
+        150.0,
+    ));
+    p.addSubview(&popup(
+        &[
+            loc("名称", "名稱", "Name"),
+            loc("扩展名", "副檔名", "Extension"),
+            loc("创建时间", "建立時間", "Created"),
+            loc("修改时间", "修改時間", "Modified"),
+            loc("拍摄时间", "拍攝時間", "Date Taken"),
+            loc("文件大小", "檔案大小", "File Size"),
+            loc("随机", "隨機", "Random"),
+            loc("Finder 顺序", "Finder 順序", "Finder Order"),
+            loc("标签", "標籤", "Tag"),
+        ],
+        prefs.sort_key as usize,
+        190.0,
+        396.0,
+        220.0,
+        target,
+        SettingControl::SortKey,
+    ));
+    p.addSubview(&label(
+        loc("排序方向", "排序方向", "Sort Order"),
+        20.0,
+        362.0,
+        150.0,
+    ));
+    p.addSubview(&popup(
+        &[
+            loc("升序", "升序", "Ascending"),
+            loc("降序", "降序", "Descending"),
+        ],
+        usize::from(!prefs.sort_ascending),
+        190.0,
+        358.0,
+        200.0,
+        target,
+        SettingControl::SortAscending,
+    ));
+    p.addSubview(&label(
+        loc("颜色标签过滤", "顏色標籤篩選", "Color Tag Filter"),
+        20.0,
+        324.0,
+        150.0,
+    ));
+    p.addSubview(&popup(
+        &[
+            loc("全部", "全部", "All"),
+            loc("红色", "紅色", "Red"),
+            loc("橙色", "橙色", "Orange"),
+            loc("黄色", "黃色", "Yellow"),
+            loc("绿色", "綠色", "Green"),
+            loc("蓝色", "藍色", "Blue"),
+            loc("紫色", "紫色", "Purple"),
+            loc("灰色", "灰色", "Gray"),
+        ],
+        prefs.color_tag_filter.unwrap_or(0) as usize,
+        190.0,
+        320.0,
+        200.0,
+        target,
+        SettingControl::ColorTagFilter,
+    ));
+    p.addSubview(&label(
+        loc("仅显示格式", "僅顯示格式", "Formats to Include"),
+        20.0,
+        286.0,
+        150.0,
+    ));
+    p.addSubview(&text_field(
+        &prefs.format_filter.join(", "),
+        190.0,
+        284.0,
+        400.0,
+        target,
+        SettingControl::FormatFilter,
+    ));
+    p.addSubview(&label(
+        loc("排除格式", "排除格式", "Formats to Exclude"),
+        20.0,
+        252.0,
+        150.0,
+    ));
+    p.addSubview(&text_field(
+        &prefs.excluded_extensions.join(", "),
+        190.0,
+        250.0,
+        400.0,
+        target,
+        SettingControl::ExcludedExtensions,
+    ));
+    p.addSubview(&label(
+        loc("文件变动处理", "檔案變動處理", "On Folder Change"),
+        20.0,
+        216.0,
+        160.0,
+    ));
+    p.addSubview(&popup(
+        &[
+            loc("自动重新载入", "自動重新載入", "Auto Reload"),
+            loc("询问后载入", "詢問後載入", "Ask Before Reload"),
+            loc("忽略变动", "忽略變動", "Ignore Changes"),
+        ],
+        prefs.file_change_policy as usize,
+        190.0,
+        212.0,
+        200.0,
+        target,
+        SettingControl::FileChangePolicy,
+    ));
+    p.addSubview(&checkbox(
+        loc("循环浏览", "循環瀏覽", "Loop Browsing"),
+        prefs.loop_browsing,
+        20.0,
+        166.0,
+        240.0,
+        target,
+        SettingControl::LoopBrowsing,
+    ));
+    p.addSubview(&checkbox(
+        loc("随机翻页", "隨機翻頁", "Random Page"),
+        prefs.random_page,
+        300.0,
+        166.0,
+        220.0,
+        target,
+        SettingControl::RandomPage,
+    ));
+    p.addSubview(&checkbox(
+        loc("穿透子文件夹", "包含子資料夾", "Include Subfolders"),
+        prefs.recursive_subfolders,
+        20.0,
+        138.0,
+        260.0,
+        target,
+        SettingControl::RecursiveSubfolders,
+    ));
+    p.addSubview(&label(
+        loc(
+            "格式用逗号分隔填写扩展名，留空表示不限；文本域按回车生效。",
+            "格式以逗號分隔填寫副檔名，留空表示不限；文字欄位按 Return 生效。",
+            "Comma-separated extensions; empty means all. Press Return to apply.",
+        ),
+        20.0,
+        80.0,
+        600.0,
+    ));
+    let t = tab_item(loc("浏览与排序", "瀏覽與排序", "Browse & Sort"), &p);
+    tabs.addTabViewItem(&t);
+
+    // ---- 鼠标与翻页：滚轮、拖拽、双击、滚动增强与长按 ----
     let p = page(mtm);
     p.addSubview(&label(
         loc("鼠标滚轮", "滑鼠滾輪", "Mouse Wheel"),
@@ -740,29 +907,20 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         SettingControl::DoubleClick,
     ));
     p.addSubview(&label(
-        loc("排序方式", "排序方式", "Sort By"),
+        loc("双击放大倍率", "雙擊放大倍率", "Double-click Zoom Factor"),
         20.0,
         298.0,
-        140.0,
+        180.0,
     ));
-    p.addSubview(&popup(
-        &[
-            loc("名称", "名稱", "Name"),
-            loc("扩展名", "副檔名", "Extension"),
-            loc("创建时间", "建立時間", "Created"),
-            loc("修改时间", "修改時間", "Modified"),
-            loc("拍摄时间", "拍攝時間", "Date Taken"),
-            loc("文件大小", "檔案大小", "File Size"),
-            loc("随机", "隨機", "Random"),
-            loc("Finder 顺序", "Finder 順序", "Finder Order"),
-            loc("标签", "標籤", "Tag"),
-        ],
-        prefs.sort_key as usize,
-        170.0,
-        294.0,
-        220.0,
+    p.addSubview(&slider(
+        1.0,
+        6.0,
+        prefs.double_click_zoom_factor,
+        200.0,
+        296.0,
+        300.0,
         target,
-        SettingControl::SortKey,
+        SettingControl::DoubleClickZoomFactor,
     ));
     p.addSubview(&checkbox(
         loc(
@@ -772,7 +930,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.scroll_enhance,
         20.0,
-        252.0,
+        254.0,
         260.0,
         target,
         SettingControl::ScrollEnhance,
@@ -781,37 +939,10 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("平滑滚动", "平滑捲動", "Smooth Scrolling"),
         prefs.scroll_smoothing,
         300.0,
-        252.0,
+        254.0,
         220.0,
         target,
         SettingControl::ScrollSmoothing,
-    ));
-    p.addSubview(&checkbox(
-        loc("循环浏览", "循環瀏覽", "Loop Browsing"),
-        prefs.loop_browsing,
-        20.0,
-        224.0,
-        240.0,
-        target,
-        SettingControl::LoopBrowsing,
-    ));
-    p.addSubview(&checkbox(
-        loc("随机翻页", "隨機翻頁", "Random Page"),
-        prefs.random_page,
-        300.0,
-        224.0,
-        200.0,
-        target,
-        SettingControl::RandomPage,
-    ));
-    p.addSubview(&checkbox(
-        loc("穿透子文件夹", "包含子資料夾", "Include Subfolders"),
-        prefs.recursive_subfolders,
-        20.0,
-        196.0,
-        240.0,
-        target,
-        SettingControl::RecursiveSubfolders,
     ));
     p.addSubview(&checkbox(
         loc(
@@ -820,17 +951,17 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
             "Hold Left Click for 1:1",
         ),
         prefs.long_press_zoom,
-        300.0,
-        196.0,
-        220.0,
+        20.0,
+        226.0,
+        260.0,
         target,
         SettingControl::LongPressZoom,
     ));
     p.addSubview(&checkbox(
         loc("罗技侧键翻页", "羅技側鍵翻頁", "Logitech Side Buttons"),
         prefs.logitech_side_nav,
-        20.0,
-        168.0,
+        300.0,
+        226.0,
         240.0,
         target,
         SettingControl::LogitechSideNav,
@@ -838,7 +969,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
     p.addSubview(&label(
         loc("缩放灵敏度", "縮放靈敏度", "Zoom Sensitivity"),
         20.0,
-        126.0,
+        184.0,
         140.0,
     ));
     p.addSubview(&slider(
@@ -846,11 +977,16 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         4.0,
         prefs.zoom_sensitivity,
         170.0,
-        124.0,
+        182.0,
         300.0,
         target,
         SettingControl::ZoomSensitivity,
     ));
+    let t = tab_item(loc("鼠标与翻页", "滑鼠與翻頁", "Mouse & Pages"), &p);
+    tabs.addTabViewItem(&t);
+
+    // ---- 幻灯片：间隔与播放方式 ----
+    let p = page(mtm);
     p.addSubview(&label(
         loc(
             "幻灯片间隔（秒）",
@@ -858,23 +994,41 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
             "Slideshow Interval (s)",
         ),
         20.0,
-        86.0,
-        140.0,
+        400.0,
+        180.0,
     ));
     p.addSubview(&slider(
         0.5,
         20.0,
         prefs.slideshow_interval,
-        170.0,
-        84.0,
+        210.0,
+        398.0,
         300.0,
         target,
         SettingControl::SlideshowInterval,
     ));
-    let t = tab_item(loc("鼠标与翻页", "滑鼠與翻頁", "Mouse & Pages"), &p);
+    p.addSubview(&checkbox(
+        loc("幻灯片随机播放", "幻燈片隨機播放", "Random Slideshow"),
+        prefs.slideshow_random,
+        20.0,
+        352.0,
+        260.0,
+        target,
+        SettingControl::SlideshowRandom,
+    ));
+    p.addSubview(&checkbox(
+        loc("幻灯片循环播放", "幻燈片循環播放", "Loop Slideshow"),
+        prefs.slideshow_loop,
+        20.0,
+        322.0,
+        260.0,
+        target,
+        SettingControl::SlideshowLoop,
+    ));
+    let t = tab_item(loc("幻灯片", "投影片", "Slideshow"), &p);
     tabs.addTabViewItem(&t);
 
-    // 贴图 / AI
+    // ---- 贴图与 AI：贴图外观、OCR、主体抠取与文本转贴图 ----
     let p = page(mtm);
     p.addSubview(&label(
         loc("贴图透明度", "貼圖透明度", "Pin Opacity"),
@@ -896,7 +1050,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("贴图窗口阴影", "貼圖視窗陰影", "Pin Window Shadow"),
         prefs.pin_shadow,
         20.0,
-        356.0,
+        362.0,
         240.0,
         target,
         SettingControl::PinShadow,
@@ -909,7 +1063,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.ocr_enabled,
         20.0,
-        320.0,
+        330.0,
         280.0,
         target,
         SettingControl::OcrEnabled,
@@ -918,7 +1072,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         loc("显示 OCR 按钮", "顯示 OCR 按鈕", "Show OCR Button"),
         prefs.show_ocr_button,
         320.0,
-        320.0,
+        330.0,
         240.0,
         target,
         SettingControl::ShowOcrButton,
@@ -931,44 +1085,58 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         ),
         prefs.subject_lift_enabled,
         20.0,
-        284.0,
+        298.0,
         280.0,
         target,
         SettingControl::SubjectLift,
     ));
     p.addSubview(&label(
+        loc("全局贴图快捷键", "全域貼圖快捷鍵", "Global Pin Shortcut"),
+        20.0,
+        262.0,
+        150.0,
+    ));
+    p.addSubview(&text_field(
+        &prefs.global_pin_shortcut,
+        190.0,
+        260.0,
+        200.0,
+        target,
+        SettingControl::GlobalPinShortcut,
+    ));
+    p.addSubview(&label(
         loc("文本转贴图设置", "文字轉貼圖設定", "Text to Pin"),
         20.0,
-        236.0,
+        220.0,
         200.0,
     ));
-    p.addSubview(&label(loc("字体", "字體", "Font"), 20.0, 206.0, 80.0));
+    p.addSubview(&label(loc("字体", "字體", "Font"), 20.0, 190.0, 80.0));
     p.addSubview(&text_field(
         &prefs.pin_text_font,
         110.0,
-        204.0,
+        188.0,
         220.0,
         target,
         SettingControl::PinTextFont,
     ));
-    p.addSubview(&label(loc("字号", "字級", "Font Size"), 20.0, 172.0, 80.0));
+    p.addSubview(&label(loc("字号", "字級", "Font Size"), 20.0, 156.0, 80.0));
     p.addSubview(&slider(
         8.0,
         48.0,
         prefs.pin_text_font_size,
         110.0,
-        170.0,
+        154.0,
         300.0,
         target,
         SettingControl::PinTextFontSize,
     ));
-    p.addSubview(&label(loc("页边距", "邊界", "Margin"), 20.0, 138.0, 80.0));
+    p.addSubview(&label(loc("页边距", "邊界", "Margin"), 20.0, 122.0, 80.0));
     p.addSubview(&slider(
         0.0,
         48.0,
         prefs.pin_text_margin,
         110.0,
-        136.0,
+        120.0,
         300.0,
         target,
         SettingControl::PinTextMargin,
@@ -976,7 +1144,7 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
     p.addSubview(&label(
         loc("最大宽度", "最大寬度", "Max Width"),
         20.0,
-        104.0,
+        88.0,
         80.0,
     ));
     p.addSubview(&slider(
@@ -984,173 +1152,12 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         1600.0,
         prefs.pin_text_max_width,
         110.0,
-        102.0,
+        86.0,
         300.0,
         target,
         SettingControl::PinTextMaxWidth,
     ));
     let t = tab_item(loc("贴图与 AI", "貼圖與 AI", "Pin & AI"), &p);
-    tabs.addTabViewItem(&t);
-
-    // 高级：原先已生效但没有设置入口的字段，以及文件变动策略与全局贴图快捷键
-    let p = page(mtm);
-    p.addSubview(&label(
-        loc("排序方向", "排序方向", "Sort Order"),
-        20.0,
-        400.0,
-        150.0,
-    ));
-    p.addSubview(&popup(
-        &[
-            loc("升序", "升序", "Ascending"),
-            loc("降序", "降序", "Descending"),
-        ],
-        usize::from(!prefs.sort_ascending),
-        190.0,
-        396.0,
-        200.0,
-        target,
-        SettingControl::SortAscending,
-    ));
-    p.addSubview(&label(
-        loc("仅显示格式", "僅顯示格式", "Formats to Include"),
-        20.0,
-        366.0,
-        150.0,
-    ));
-    p.addSubview(&text_field(
-        &prefs.format_filter.join(", "),
-        190.0,
-        364.0,
-        400.0,
-        target,
-        SettingControl::FormatFilter,
-    ));
-    p.addSubview(&label(
-        loc("排除格式", "排除格式", "Formats to Exclude"),
-        20.0,
-        332.0,
-        150.0,
-    ));
-    p.addSubview(&text_field(
-        &prefs.excluded_extensions.join(", "),
-        190.0,
-        330.0,
-        400.0,
-        target,
-        SettingControl::ExcludedExtensions,
-    ));
-    p.addSubview(&label(
-        loc("颜色标签过滤", "顏色標籤篩選", "Color Tag Filter"),
-        20.0,
-        298.0,
-        150.0,
-    ));
-    p.addSubview(&popup(
-        &[
-            loc("全部", "全部", "All"),
-            loc("红色", "紅色", "Red"),
-            loc("橙色", "橙色", "Orange"),
-            loc("黄色", "黃色", "Yellow"),
-            loc("绿色", "綠色", "Green"),
-            loc("蓝色", "藍色", "Blue"),
-            loc("紫色", "紫色", "Purple"),
-            loc("灰色", "灰色", "Gray"),
-        ],
-        prefs.color_tag_filter.unwrap_or(0) as usize,
-        190.0,
-        294.0,
-        200.0,
-        target,
-        SettingControl::ColorTagFilter,
-    ));
-    p.addSubview(&label(
-        loc("双击放大倍率", "雙擊放大倍率", "Double-click Zoom Factor"),
-        20.0,
-        264.0,
-        150.0,
-    ));
-    p.addSubview(&slider(
-        1.0,
-        6.0,
-        prefs.double_click_zoom_factor,
-        190.0,
-        262.0,
-        300.0,
-        target,
-        SettingControl::DoubleClickZoomFactor,
-    ));
-    p.addSubview(&label(
-        loc("文件变动处理", "檔案變動處理", "On Folder Change"),
-        20.0,
-        230.0,
-        150.0,
-    ));
-    p.addSubview(&popup(
-        &[
-            loc("自动重新载入", "自動重新載入", "Auto Reload"),
-            loc("询问后载入", "詢問後載入", "Ask Before Reload"),
-            loc("忽略变动", "忽略變動", "Ignore Changes"),
-        ],
-        prefs.file_change_policy as usize,
-        190.0,
-        226.0,
-        200.0,
-        target,
-        SettingControl::FileChangePolicy,
-    ));
-    p.addSubview(&label(
-        loc("全局贴图快捷键", "全域貼圖快捷鍵", "Global Pin Shortcut"),
-        20.0,
-        196.0,
-        150.0,
-    ));
-    p.addSubview(&text_field(
-        &prefs.global_pin_shortcut,
-        190.0,
-        194.0,
-        200.0,
-        target,
-        SettingControl::GlobalPinShortcut,
-    ));
-    p.addSubview(&checkbox(
-        loc("显示工具栏", "顯示工具列", "Show Toolbar"),
-        prefs.show_toolbar,
-        20.0,
-        158.0,
-        240.0,
-        target,
-        SettingControl::ShowToolbar,
-    ));
-    p.addSubview(&checkbox(
-        loc("幻灯片随机播放", "幻燈片隨機播放", "Random Slideshow"),
-        prefs.slideshow_random,
-        300.0,
-        158.0,
-        240.0,
-        target,
-        SettingControl::SlideshowRandom,
-    ));
-    p.addSubview(&checkbox(
-        loc("幻灯片循环播放", "幻燈片循環播放", "Loop Slideshow"),
-        prefs.slideshow_loop,
-        20.0,
-        128.0,
-        240.0,
-        target,
-        SettingControl::SlideshowLoop,
-    ));
-    p.addSubview(&label(
-        loc(
-            "格式用逗号分隔填写扩展名，留空表示不限；文本域按回车生效。",
-            "格式以逗號分隔填寫副檔名，留空表示不限；文字欄位按 Return 生效。",
-            "Comma-separated extensions; empty means all. Press Return to apply.",
-        ),
-        20.0,
-        92.0,
-        600.0,
-    ));
-    let t = tab_item(loc("高级", "進階", "Advanced"), &p);
     tabs.addTabViewItem(&t);
 
     if let Some(content) = win.contentView() {

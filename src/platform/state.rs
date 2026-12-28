@@ -1,6 +1,7 @@
 //! 主线程运行时状态与核心业务逻辑（打开、翻页、缩放、编辑、贴图）。
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,6 +46,8 @@ pub struct Runtime {
     pub original: Option<CFRetained<CGImage>>,
     pub layout: LayoutResult,
     pub edit: EditState,
+    /// 每张图片的编辑状态（按路径保存，会话内非破坏性保留；切图返回后自动恢复）。
+    pub edits: HashMap<PathBuf, EditState>,
     pub cache: ImageCache,
     pub thumb_cache: ImageCache,
     pub window: Option<Retained<NSWindow>>,
@@ -101,6 +104,8 @@ pub struct Runtime {
     pub detail_requested: bool,
     /// 当前显示图像是否经过编辑（细节代理需从内存图像生成而非磁盘）。
     pub edited_since_load: bool,
+    /// 「全屏浏览」临时沉浸态：隐藏侧栏、信息面板、缩略图栏与工具栏（不写盘）。
+    pub immersive: bool,
     /// 当前 `decoded.image` 是懒裁剪子图，尚未在后台物化为独立位图。
     pub lazy_edited_image: bool,
     /// 细节代理请求代数：切换图片或编辑后递增，用于丢弃过期的后台结果。
@@ -143,6 +148,7 @@ impl Runtime {
                 zoom: 1.0,
             },
             edit: EditState::default(),
+            edits: HashMap::new(),
             cache: ImageCache::new(cache_capacity),
             thumb_cache: ImageCache::new(thumb_capacity),
             window: None,
@@ -180,6 +186,7 @@ impl Runtime {
             last_prefs_save: Cell::new(None),
             detail_requested: false,
             edited_since_load: false,
+            immersive: false,
             lazy_edited_image: false,
             detail_generation: 0,
             zoom_override: None,
@@ -312,7 +319,41 @@ impl Runtime {
         }
         self.clear_crop_state();
         self.set_zoom_override(ZoomMode::FitWindow, backing);
+        if applied {
+            self.remember_edit();
+        }
         Ok(applied)
+    }
+
+    /// 记录当前图片的编辑状态（非破坏性）：切到其他图片后再次返回时恢复。
+    /// 若编辑已全部撤销（恒等状态），则从记录中移除。
+    pub fn remember_edit(&mut self) {
+        let Some(path) = self.collection.current_path() else {
+            return;
+        };
+        if self.edit.is_identity() {
+            self.edits.remove(&path);
+        } else {
+            self.edits.insert(path, self.edit);
+        }
+    }
+
+    /// 取回当前图片保存过的编辑状态并应用到已解码图像。
+    /// 解码完成或切回已编辑图片时调用；无记录时回到恒等编辑状态。
+    pub fn restore_saved_edit(&mut self) -> Result<()> {
+        let Some(path) = self.collection.current_path() else {
+            return Ok(());
+        };
+        let saved = self.edits.get(&path).copied().unwrap_or_default();
+        self.edit = saved;
+        if saved.is_identity() {
+            return Ok(());
+        }
+        if let Err(e) = self.apply_edit_to_decoded() {
+            self.edit = EditState::default();
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// 只在排序/筛选真正依赖标签时，才为整个集合补读系统标签。
@@ -557,6 +598,7 @@ impl Runtime {
         self.edited_since_load = false;
         self.detail_generation = self.detail_generation.wrapping_add(1);
         self.last_error = None;
+        self.restore_saved_edit()?;
         self.needs_redraw = true;
         Ok(())
     }
@@ -571,6 +613,9 @@ impl Runtime {
         self.clear_hd();
         self.edited_since_load = false;
         self.last_error = None;
+        if let Err(e) = self.restore_saved_edit() {
+            self.last_error = Some(e.to_string());
+        }
         self.needs_redraw = true;
     }
 
@@ -688,6 +733,7 @@ impl Runtime {
             return Ok(());
         };
         crate::platform::fs::trash_file(&path)?;
+        self.edits.remove(&path);
         let folder = self.collection.folder.clone();
         if let Some(dir) = folder.as_deref() {
             let entries = self.scan_folder(dir);
@@ -753,19 +799,20 @@ impl Runtime {
         let slideshow = self.slideshow_active;
         // 裁剪编辑期间隐藏左右面板与缩略图栏，让图片与四角调节柄占据完整画布。
         let crop_focus = self.crop_active;
-        let left = if !slideshow && !crop_focus && self.prefs.sidebar_visible {
+        let immersive = self.immersive;
+        let left = if !slideshow && !crop_focus && !immersive && self.prefs.sidebar_visible {
             crate::ui::sidebar::SIDEBAR_WIDTH
         } else {
             0.0
         };
-        let right = if !slideshow && !crop_focus && self.info_panel_visible() {
+        let right = if !slideshow && !crop_focus && !immersive && self.info_panel_visible() {
             crate::ui::info_panel::INFO_PANEL_WIDTH
         } else {
             0.0
         };
         self.canvas_left = left;
         window_rect.width = (window_rect.width - left - right).max(1.0);
-        if !slideshow && !crop_focus && self.bottom_bar_visible() {
+        if !slideshow && !crop_focus && !immersive && self.bottom_bar_visible() {
             let bar_h = crate::ui::thumbnail_bar::bar_height(self.prefs.thumbnail_size);
             window_rect.height = (window_rect.height - bar_h).max(1.0);
         }

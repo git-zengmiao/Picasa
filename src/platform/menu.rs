@@ -1,14 +1,18 @@
 //! 主菜单、图片右键菜单与标签子菜单。
 
+use std::collections::HashSet;
+
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{MainThreadOnly, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSFontWeightMedium, NSImage, NSImageSymbolConfiguration, NSMenu, NSMenuItem,
+    NSApplication, NSEventModifierFlags, NSFontWeightMedium, NSImage, NSImageSymbolConfiguration,
+    NSMenu, NSMenuItem,
 };
 use objc2_foundation::{MainThreadMarker, NSString};
 
 use crate::config::{Language, Preferences};
+use crate::domain::shortcuts::{Action, KeyCombo, default_shortcuts};
 use crate::ui::info_panel::{colored_symbol, tag_color};
 
 /// 菜单命令，通过 NSMenuItem.tag 传递。
@@ -176,42 +180,226 @@ impl Command {
     }
 }
 
-fn item(title: &str, cmd: Command, key: &str, target: &AnyObject) -> Retained<NSMenuItem> {
-    let mtm = MainThreadMarker::new().unwrap();
-    let action = objc2::sel!(menuAction:);
-    let item = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            Some(action),
-            &NSString::from_str(key),
-        )
-    };
-    item.setTag(cmd.tag());
-    unsafe { item.setTarget(Some(target)) };
-    item
+fn tr(lang: Language, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        Language::SimplifiedChinese => zh,
+        Language::TraditionalChinese => tw,
+        Language::English => en,
+    }
 }
 
-/// 带图标（或纯文本）的菜单项。
-fn item_with_image(
-    title: &str,
-    cmd: Command,
-    key: &str,
-    image: Option<Retained<NSImage>>,
-    target: &AnyObject,
-) -> Retained<NSMenuItem> {
-    let it = item(title, cmd, key, target);
-    if let Some(image) = image {
-        it.setImage(Some(&image));
-        // macOS 27 起 AppKit 默认隐藏菜单项符号图像；显式声明始终显示。
-        // 旧系统没有该属性，先探测选择器再调用。
-        if it.respondsToSelector(objc2::sel!(setPreferredImageVisibility:)) {
-            unsafe {
-                let _: () = msg_send![&*it, setPreferredImageVisibility: 1isize];
+/// 菜单项的快捷键来源。
+#[derive(Clone, Copy)]
+enum KeySpec {
+    /// 跟随用户在偏好设置中自定义的快捷键；若该快捷键不带 ⌘/⌃（例如单字母），
+    /// 则退回到静态菜单加速键（避免单键菜单项吞掉文本框输入）。
+    Action(Action, Option<&'static str>),
+    /// 固定的系统菜单加速键（不带 ⌘/⌃ 的不会被采用）。
+    Combo(&'static str),
+    None,
+}
+
+fn combo_has_accelerator(combo: &str) -> bool {
+    let c = KeyCombo::parse(combo);
+    c.cmd || c.ctrl
+}
+
+/// 组合键的规范化签名，用于检测冲突。
+fn combo_signature(combo: &str) -> String {
+    let c = KeyCombo::parse(combo);
+    format!("{}|{}|{}|{}|{}", c.key, c.cmd, c.alt, c.ctrl, c.shift)
+}
+
+fn configured_combo(prefs: &Preferences, action: Action) -> String {
+    prefs
+        .shortcut(action)
+        .map(str::to_owned)
+        .or_else(|| {
+            default_shortcuts()
+                .into_iter()
+                .find(|(a, _)| *a == action)
+                .map(|(_, c)| c.to_owned())
+        })
+        .unwrap_or_default()
+}
+
+fn apply_combo(item: &NSMenuItem, combo: &str) {
+    let c = KeyCombo::parse(combo);
+    if !(c.cmd || c.ctrl) {
+        return;
+    }
+    let key = match c.key.as_str() {
+        "Return" => "\r".to_owned(),
+        "Esc" => "\u{1b}".to_owned(),
+        "Backspace" => "\u{7f}".to_owned(),
+        "Tab" => "\t".to_owned(),
+        "Space" => " ".to_owned(),
+        other => other.to_owned(),
+    };
+    item.setKeyEquivalent(&NSString::from_str(&key));
+    let mut mask = NSEventModifierFlags::empty();
+    if c.cmd {
+        mask |= NSEventModifierFlags::Command;
+    }
+    if c.ctrl {
+        mask |= NSEventModifierFlags::Control;
+    }
+    if c.alt {
+        mask |= NSEventModifierFlags::Option;
+    }
+    if c.shift {
+        mask |= NSEventModifierFlags::Shift;
+    }
+    item.setKeyEquivalentModifierMask(mask);
+}
+
+struct MenuKit<'a> {
+    target: &'a AnyObject,
+    prefs: &'a Preferences,
+    lang: Language,
+    /// 已占用的快捷键签名。
+    used: HashSet<String>,
+    /// 由可自定义动作产生的快捷键签名：静态加速键不得抢占这些组合。
+    reserved: HashSet<String>,
+}
+
+impl<'a> MenuKit<'a> {
+    fn new(target: &'a AnyObject, prefs: &'a Preferences) -> Self {
+        let mut reserved = HashSet::new();
+        for action in Action::ALL {
+            let combo = configured_combo(prefs, action);
+            if combo_has_accelerator(&combo) {
+                reserved.insert(combo_signature(&combo));
             }
         }
+        Self {
+            target,
+            prefs,
+            lang: prefs.language,
+            // `used` 记录实际已落到菜单项上的快捷键，必须从空开始：
+            // 若预填 reserved，可自定义动作自身也会被判定为重复而全部丢失加速键。
+            used: HashSet::new(),
+            reserved,
+        }
     }
-    it
+
+    fn key_for(&mut self, spec: KeySpec) -> Option<String> {
+        match spec {
+            KeySpec::Action(action, fallback) => {
+                let combo = configured_combo(self.prefs, action);
+                if combo_has_accelerator(&combo) {
+                    let sig = combo_signature(&combo);
+                    if self.used.insert(sig) {
+                        return Some(combo);
+                    }
+                    return None;
+                }
+                let fallback = fallback?;
+                let sig = combo_signature(fallback);
+                // 回退加速键不得抢占任何可自定义动作的当前组合（如裁剪的回退 Cmd+C
+                // 必须让位于「拷贝图像」的 Cmd+C），否则用户的自定义键位会失效。
+                if self.reserved.contains(&sig) || !self.used.insert(sig) {
+                    None
+                } else {
+                    Some(fallback.to_owned())
+                }
+            }
+            KeySpec::Combo(combo) => {
+                if !combo_has_accelerator(combo) {
+                    return None;
+                }
+                let sig = combo_signature(combo);
+                if self.reserved.contains(&sig) {
+                    return None;
+                }
+                if self.used.insert(sig) {
+                    Some(combo.to_owned())
+                } else {
+                    None
+                }
+            }
+            KeySpec::None => None,
+        }
+    }
+
+    fn item(&mut self, title: &str, cmd: Command, key: KeySpec) -> Retained<NSMenuItem> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let key = self.key_for(key);
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                Some(objc2::sel!(menuAction:)),
+                &NSString::from_str(""),
+            )
+        };
+        item.setTag(cmd.tag());
+        unsafe { item.setTarget(Some(self.target)) };
+        if let Some(combo) = key {
+            apply_combo(&item, &combo);
+        }
+        item
+    }
+
+    /// 带图标（或纯文本）的菜单项。
+    fn item_with_image(
+        &mut self,
+        title: &str,
+        cmd: Command,
+        key: KeySpec,
+        image: Option<Retained<NSImage>>,
+    ) -> Retained<NSMenuItem> {
+        let it = self.item(title, cmd, key);
+        if let Some(image) = image {
+            it.setImage(Some(&image));
+            // macOS 27 起 AppKit 默认隐藏菜单项符号图像；显式声明始终显示。
+            // 旧系统没有该属性，先探测选择器再调用。
+            if it.respondsToSelector(objc2::sel!(setPreferredImageVisibility:)) {
+                unsafe {
+                    let _: () = msg_send![&*it, setPreferredImageVisibility: 1isize];
+                }
+            }
+        }
+        it
+    }
+
+    fn tag_item(
+        &mut self,
+        title: &str,
+        cmd: Command,
+        key: KeySpec,
+        code: u8,
+    ) -> Retained<NSMenuItem> {
+        let image = colored_symbol("circle.fill", &tag_color(code), 12.5);
+        self.item_with_image(title, cmd, key, image)
+    }
+
+    fn separator(&self, mtm: MainThreadMarker) -> Retained<NSMenuItem> {
+        NSMenuItem::separatorItem(mtm)
+    }
+
+    fn parent_item(&self, title: &str, sub: &NSMenu) -> Retained<NSMenuItem> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let parent = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &NSString::from_str(title),
+                None,
+                &NSString::from_str(""),
+            )
+        };
+        parent.setSubmenu(Some(sub));
+        parent
+    }
+
+    fn submenu(&self, title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenuItem> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
+        for it in items {
+            menu.addItem(it);
+        }
+        self.parent_item(title, &menu)
+    }
 }
 
 /// 系统符号模板图标，尺寸与菜单文字匹配。
@@ -226,50 +414,11 @@ fn menu_symbol(name: &str) -> Option<Retained<NSImage>> {
     base.imageWithSymbolConfiguration(&cfg)
 }
 
-/// 标签菜单项：彩色圆点 + 标签名（圆点颜色与系统标签颜色一致）。
-fn tag_item(
-    title: &str,
-    cmd: Command,
-    key: &str,
-    code: u8,
-    target: &AnyObject,
-) -> Retained<NSMenuItem> {
-    let image = colored_symbol("circle.fill", &tag_color(code), 12.5);
-    item_with_image(title, cmd, key, image, target)
-}
-
-fn separator(mtm: MainThreadMarker) -> Retained<NSMenuItem> {
-    NSMenuItem::separatorItem(mtm)
-}
-
-fn parent_item(title: &str, sub: &NSMenu) -> Retained<NSMenuItem> {
-    let mtm = MainThreadMarker::new().unwrap();
-    let parent = unsafe {
-        NSMenuItem::initWithTitle_action_keyEquivalent(
-            NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
-            None,
-            &NSString::from_str(""),
-        )
-    };
-    parent.setSubmenu(Some(sub));
-    parent
-}
-
-fn submenu(title: &str, items: &[Retained<NSMenuItem>]) -> Retained<NSMenuItem> {
-    let mtm = MainThreadMarker::new().unwrap();
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
-    for it in items {
-        menu.addItem(it);
-    }
-    parent_item(title, &menu)
-}
-
-/// 安装完整主菜单。
-pub fn setup_main_menu(target: &AnyObject) {
+/// 安装完整主菜单（文案与快捷键跟随偏好设置）。
+pub fn setup_main_menu(target: &AnyObject, prefs: &Preferences) {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
-    unsafe { app.setMainMenu(Some(&build_main_menu(target))) };
+    unsafe { app.setMainMenu(Some(&build_main_menu(target, prefs))) };
 }
 
 /// 状态栏图标的下拉菜单：完整主菜单 + 顶部常用项。
@@ -277,145 +426,382 @@ pub fn setup_main_menu(target: &AnyObject) {
 /// macOS 不允许「没有 Dock 图标却拥有系统菜单栏」（Apple 开发者论坛
 /// thread/10413、NSApplicationActivationPolicyAccessory 文档），因此隐藏 Dock
 /// 图标后主菜单虽仍存在却不会显示。这里把同一份菜单挂到状态项上作为替代入口。
-pub fn status_bar_menu(target: &AnyObject, lang: Language) -> Retained<NSMenu> {
+pub fn status_bar_menu(target: &AnyObject, prefs: &Preferences) -> Retained<NSMenu> {
     let mtm = MainThreadMarker::new().unwrap();
-    let menu = build_main_menu(target);
+    let lang = prefs.language;
+    let menu = build_main_menu(target, prefs);
     // 顶层快捷项跟随偏好语言；分组子菜单与主菜单共用同一套文案。
     let (quick, quit_title) = match lang {
         Language::SimplifiedChinese => (["打开图片…", "打开文件夹…", "偏好设置…"], "退出"),
         Language::TraditionalChinese => (["開啟圖片…", "開啟資料夾…", "偏好設定…"], "結束"),
         Language::English => (["Open Image…", "Open Folder…", "Preferences…"], "Quit"),
     };
+    let mut kit = MenuKit {
+        target,
+        prefs,
+        lang,
+        used: HashSet::new(),
+        reserved: HashSet::new(),
+    };
     let cmds = [Command::OpenFile, Command::OpenFolder, Command::Settings];
     for (i, (title, cmd)) in quick.iter().zip(cmds).enumerate() {
-        menu.insertItem_atIndex(&item(title, cmd, "", target), i as isize);
+        menu.insertItem_atIndex(&kit.item(title, cmd, KeySpec::None), i as isize);
     }
-    menu.insertItem_atIndex(&separator(mtm), quick.len() as isize);
-    menu.addItem(&separator(mtm));
-    menu.addItem(&item(quit_title, Command::Quit, "", target));
+    menu.insertItem_atIndex(&kit.separator(mtm), quick.len() as isize);
+    menu.addItem(&kit.separator(mtm));
+    menu.addItem(&kit.item(quit_title, Command::Quit, KeySpec::None));
     menu
 }
 
 /// 构建完整主菜单（不安装到应用）。
-fn build_main_menu(target: &AnyObject) -> Retained<NSMenu> {
+fn build_main_menu(target: &AnyObject, prefs: &Preferences) -> Retained<NSMenu> {
     let mtm = MainThreadMarker::new().unwrap();
+    let mut kit = MenuKit::new(target, prefs);
+    let lang = kit.lang;
     let main = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Picasa"));
 
     // 应用菜单
     let app_menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("Picasa"));
-    app_menu.addItem(&item("关于 Picasa", Command::About, "", target));
-    app_menu.addItem(&separator(mtm));
-    app_menu.addItem(&item("偏好设置…", Command::Settings, ",", target));
-    app_menu.addItem(&separator(mtm));
-    app_menu.addItem(&item("隐藏 Picasa", Command::HideApp, "h", target));
-    app_menu.addItem(&separator(mtm));
-    app_menu.addItem(&item("退出 Picasa", Command::Quit, "q", target));
-    main.addItem(&parent_item("Picasa", &app_menu));
+    app_menu.addItem(&kit.item(
+        tr(lang, "关于 Picasa", "關於 Picasa", "About Picasa"),
+        Command::About,
+        KeySpec::None,
+    ));
+    app_menu.addItem(&kit.separator(mtm));
+    app_menu.addItem(&kit.item(
+        tr(lang, "偏好设置…", "偏好設定…", "Settings…"),
+        Command::Settings,
+        KeySpec::Action(Action::OpenSettings, Some("Cmd+,")),
+    ));
+    app_menu.addItem(&kit.separator(mtm));
+    app_menu.addItem(&kit.item(
+        tr(lang, "隐藏 Picasa", "隱藏 Picasa", "Hide Picasa"),
+        Command::HideApp,
+        KeySpec::Combo("Cmd+H"),
+    ));
+    app_menu.addItem(&kit.separator(mtm));
+    app_menu.addItem(&kit.item(
+        tr(lang, "退出 Picasa", "結束 Picasa", "Quit Picasa"),
+        Command::Quit,
+        KeySpec::Combo("Cmd+Q"),
+    ));
+    main.addItem(&kit.parent_item("Picasa", &app_menu));
 
     // 文件
-    let file = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("文件"));
-    file.addItem(&item("打开图片…", Command::OpenFile, "o", target));
-    file.addItem(&item("打开文件夹…", Command::OpenFolder, "O", target));
-    file.addItem(&item("将当前图片钉在桌面", Command::OpenPin, "", target));
-    file.addItem(&item("粘贴为新贴图", Command::PasteAsPin, "n", target));
-    file.addItem(&separator(mtm));
-    file.addItem(&item("导出…", Command::Export, "s", target));
-    file.addItem(&item(
-        "导出时去除 EXIF",
+    let file_title = tr(lang, "文件", "檔案", "File");
+    let file = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(file_title));
+    file.addItem(&kit.item(
+        tr(lang, "打开图片…", "開啟圖片…", "Open Image…"),
+        Command::OpenFile,
+        KeySpec::Combo("Cmd+O"),
+    ));
+    file.addItem(&kit.item(
+        tr(lang, "打开文件夹…", "開啟資料夾…", "Open Folder…"),
+        Command::OpenFolder,
+        KeySpec::Combo("Cmd+Shift+O"),
+    ));
+    file.addItem(&kit.item(
+        tr(
+            lang,
+            "将当前图片钉在桌面",
+            "將目前圖片釘在桌面",
+            "Pin Current Image to Desktop",
+        ),
+        Command::OpenPin,
+        KeySpec::Action(Action::PinToDesktop, None),
+    ));
+    file.addItem(&kit.item(
+        tr(lang, "粘贴为新贴图", "貼上為新貼圖", "Paste as New Pin"),
+        Command::PasteAsPin,
+        KeySpec::Action(Action::Paste, Some("Cmd+N")),
+    ));
+    file.addItem(&kit.separator(mtm));
+    file.addItem(&kit.item(
+        tr(lang, "导出…", "匯出…", "Export…"),
+        Command::Export,
+        KeySpec::Combo("Cmd+S"),
+    ));
+    file.addItem(&kit.item(
+        tr(
+            lang,
+            "导出时去除 EXIF",
+            "匯出時移除 EXIF",
+            "Strip EXIF on Export",
+        ),
         Command::ExportStripExif,
-        "",
-        target,
+        KeySpec::None,
     ));
-    file.addItem(&item("移到废纸篓", Command::Delete, "", target));
-    file.addItem(&item("静默删除", Command::DeleteSilent, "\u{7f}", target));
-    file.addItem(&separator(mtm));
-    file.addItem(&item(
-        "在 Finder 中显示",
+    file.addItem(&kit.item(
+        tr(lang, "移到废纸篓", "移到垃圾桶", "Move to Trash"),
+        Command::Delete,
+        KeySpec::Action(Action::DeleteAsk, None),
+    ));
+    file.addItem(&kit.item(
+        tr(lang, "静默删除", "靜默刪除", "Delete Silently"),
+        Command::DeleteSilent,
+        KeySpec::Action(Action::DeleteSilent, None),
+    ));
+    file.addItem(&kit.separator(mtm));
+    file.addItem(&kit.item(
+        tr(
+            lang,
+            "在 Finder 中显示",
+            "在 Finder 中顯示",
+            "Reveal in Finder",
+        ),
         Command::RevealInFinder,
-        "",
-        target,
+        KeySpec::None,
     ));
-    file.addItem(&item(
-        "用其他应用打开",
+    file.addItem(&kit.item(
+        tr(lang, "用其他应用打开", "用其他應用程式開啟", "Open With…"),
         Command::OpenWithExternal,
-        "",
-        target,
+        KeySpec::None,
     ));
-    file.addItem(&separator(mtm));
-    file.addItem(&item("最近打开", Command::ClearRecent, "", target));
-    file.addItem(&separator(mtm));
-    file.addItem(&item("关闭窗口", Command::CloseWindow, "w", target));
-    file.addItem(&item("关闭所有窗口", Command::CloseAllWindows, "W", target));
-    main.addItem(&parent_item("文件", &file));
+    file.addItem(&kit.separator(mtm));
+    file.addItem(&kit.item(
+        tr(lang, "清除最近打开记录", "清除最近開啟記錄", "Clear Recent"),
+        Command::ClearRecent,
+        KeySpec::None,
+    ));
+    file.addItem(&kit.separator(mtm));
+    file.addItem(&kit.item(
+        tr(lang, "关闭窗口", "關閉視窗", "Close Window"),
+        Command::CloseWindow,
+        KeySpec::Action(Action::CloseWindow, Some("Cmd+W")),
+    ));
+    file.addItem(&kit.item(
+        tr(lang, "关闭所有窗口", "關閉所有視窗", "Close All Windows"),
+        Command::CloseAllWindows,
+        KeySpec::Combo("Cmd+Shift+W"),
+    ));
+    main.addItem(&kit.parent_item(file_title, &file));
 
     // 显示
-    let view = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("显示"));
-    view.addItem(&item("放大", Command::ZoomIn, "=", target));
-    view.addItem(&item("缩小", Command::ZoomOut, "-", target));
-    view.addItem(&item("实际尺寸 (1:1)", Command::ActualSize, "1", target));
-    view.addItem(&item("适应窗口", Command::FitWindow, "0", target));
-    view.addItem(&separator(mtm));
-    view.addItem(&item("全屏浏览", Command::Fullscreen, "f", target));
-    view.addItem(&item("隐藏/显示界面", Command::HideUi, "z", target));
-    view.addItem(&item("缩略图栏", Command::ToggleThumbnails, "g", target));
-    view.addItem(&item("侧边栏", Command::ToggleSidebar, "G", target));
-    view.addItem(&item("操作提示", Command::ToggleHints, "h", target));
-    view.addItem(&item("图片信息", Command::ShowInfo, "i", target));
-    main.addItem(&parent_item("显示", &view));
+    let view_title = tr(lang, "显示", "顯示", "View");
+    let view = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(view_title));
+    view.addItem(&kit.item(
+        tr(lang, "放大", "放大", "Zoom In"),
+        Command::ZoomIn,
+        KeySpec::Action(Action::ZoomIn, Some("Cmd+=")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "缩小", "縮小", "Zoom Out"),
+        Command::ZoomOut,
+        KeySpec::Action(Action::ZoomOut, Some("Cmd+-")),
+    ));
+    view.addItem(&kit.item(
+        tr(
+            lang,
+            "实际尺寸 (1:1)",
+            "實際尺寸 (1:1)",
+            "Actual Size (1:1)",
+        ),
+        Command::ActualSize,
+        // 默认键位 "1" 是单键（由 keyDown 处理）；不占用 Cmd+1，留给颜色标签。
+        KeySpec::Action(Action::ZoomActual, None),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "适应窗口", "適應視窗", "Fit to Window"),
+        Command::FitWindow,
+        KeySpec::Action(Action::ZoomFit, Some("Cmd+0")),
+    ));
+    view.addItem(&kit.separator(mtm));
+    view.addItem(&kit.item(
+        tr(lang, "全屏浏览", "全螢幕瀏覽", "Full Screen"),
+        Command::Fullscreen,
+        KeySpec::Action(Action::ToggleFullscreen, Some("Cmd+F")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "隐藏/显示界面", "隱藏/顯示介面", "Hide / Show UI"),
+        Command::HideUi,
+        KeySpec::Action(Action::ToggleChrome, Some("Cmd+Z")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "缩略图栏", "縮圖欄", "Thumbnail Bar"),
+        Command::ToggleThumbnails,
+        KeySpec::Action(Action::ToggleThumbnails, Some("Cmd+G")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "侧边栏", "側邊欄", "Sidebar"),
+        Command::ToggleSidebar,
+        KeySpec::Action(Action::ToggleSidebar, Some("Cmd+Shift+G")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "操作提示", "操作提示", "Hints"),
+        Command::ToggleHints,
+        KeySpec::Action(Action::ToggleHints, Some("Cmd+H")),
+    ));
+    view.addItem(&kit.item(
+        tr(lang, "图片信息", "圖片資訊", "Image Info"),
+        Command::ShowInfo,
+        KeySpec::Action(Action::ShowInfo, Some("Cmd+I")),
+    ));
+    main.addItem(&kit.parent_item(view_title, &view));
 
     // 图片
-    let img = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("图片"));
-    img.addItem(&item("上一张", Command::Previous, "", target));
-    img.addItem(&item("下一张", Command::Next, "", target));
-    img.addItem(&item("随机翻页", Command::RandomPage, "r", target));
-    img.addItem(&separator(mtm));
-    img.addItem(&item("向左旋转", Command::RotateLeft, "l", target));
-    img.addItem(&item("向右旋转", Command::RotateRight, "R", target));
-    img.addItem(&item("水平翻转", Command::FlipHorizontal, "T", target));
-    img.addItem(&item("垂直翻转", Command::FlipVertical, "t", target));
-    img.addItem(&item("裁剪", Command::Crop, "c", target));
-    img.addItem(&item("裁剪并覆盖保存", Command::CropOverwrite, "C", target));
-    img.addItem(&separator(mtm));
-    img.addItem(&item_with_image(
-        "拷贝图像",
+    let img_title = tr(lang, "图片", "圖片", "Image");
+    let img = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(img_title));
+    img.addItem(&kit.item(
+        tr(lang, "上一张", "上一張", "Previous"),
+        Command::Previous,
+        KeySpec::Action(Action::Previous, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "下一张", "下一張", "Next"),
+        Command::Next,
+        KeySpec::Action(Action::Next, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "随机翻页", "隨機翻頁", "Random Page"),
+        Command::RandomPage,
+        KeySpec::Action(Action::RandomPage, None),
+    ));
+    img.addItem(&kit.separator(mtm));
+    img.addItem(&kit.item(
+        tr(lang, "向左旋转", "向左旋轉", "Rotate Left"),
+        Command::RotateLeft,
+        KeySpec::Action(Action::RotateLeft, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "向右旋转", "向右旋轉", "Rotate Right"),
+        Command::RotateRight,
+        KeySpec::Action(Action::RotateRight, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "水平翻转", "水平翻轉", "Flip Horizontal"),
+        Command::FlipHorizontal,
+        KeySpec::Action(Action::FlipHorizontal, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "垂直翻转", "垂直翻轉", "Flip Vertical"),
+        Command::FlipVertical,
+        KeySpec::Action(Action::FlipVertical, None),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "裁剪", "裁剪", "Crop"),
+        Command::Crop,
+        KeySpec::Action(Action::Crop, Some("Cmd+C")),
+    ));
+    img.addItem(&kit.item(
+        tr(lang, "裁剪并覆盖保存", "裁剪並覆蓋儲存", "Crop & Overwrite"),
+        Command::CropOverwrite,
+        KeySpec::Combo("Cmd+Shift+C"),
+    ));
+    img.addItem(&kit.separator(mtm));
+    img.addItem(&kit.item_with_image(
+        tr(lang, "拷贝图像", "拷貝圖像", "Copy Image"),
         Command::CopyImage,
-        "c",
+        KeySpec::Action(Action::CopyImage, None),
         menu_symbol("photo"),
-        target,
     ));
-    img.addItem(&item("拷贝对象", Command::CopySubject, "", target));
-    img.addItem(&item("文字识别并复制", Command::LiveTextCopy, "", target));
-    img.addItem(&separator(mtm));
-    img.addItem(&item("幻灯片播放", Command::Slideshow, "\r", target));
-    img.addItem(&submenu(
-        "排序方式",
-        &[
-            item("按名称", Command::SortByName, "", target),
-            item("按拍摄/创建时间", Command::SortByDate, "", target),
-            item("按文件大小", Command::SortBySize, "", target),
-        ],
+    img.addItem(&kit.item(
+        tr(lang, "拷贝对象", "拷貝物件", "Copy Subject"),
+        Command::CopySubject,
+        KeySpec::None,
     ));
-    img.addItem(&submenu(
-        "标签",
-        &[
-            tag_item("红色", Command::TagRed, "1", 1, target),
-            tag_item("橙色", Command::TagOrange, "2", 2, target),
-            tag_item("黄色", Command::TagYellow, "3", 3, target),
-            tag_item("绿色", Command::TagGreen, "4", 4, target),
-            tag_item("蓝色", Command::TagBlue, "5", 5, target),
-            tag_item("紫色", Command::TagPurple, "6", 6, target),
-            tag_item("灰色", Command::TagGray, "7", 7, target),
-            separator(mtm),
-            item("未打标签筛选", Command::FilterUntagged, "", target),
-            item("一键清除标签", Command::ClearTags, "", target),
-        ],
+    img.addItem(&kit.item(
+        tr(lang, "文字识别并复制", "文字辨識並複製", "Copy Text (OCR)"),
+        Command::LiveTextCopy,
+        KeySpec::None,
     ));
-    main.addItem(&parent_item("图片", &img));
+    img.addItem(&kit.separator(mtm));
+    img.addItem(&kit.item(
+        tr(lang, "幻灯片播放", "投影片播放", "Slideshow"),
+        Command::Slideshow,
+        KeySpec::Action(Action::Slideshow, None),
+    ));
+    let sort_items = vec![
+        kit.item(
+            tr(lang, "按名称", "依名稱", "By Name"),
+            Command::SortByName,
+            KeySpec::None,
+        ),
+        kit.item(
+            tr(
+                lang,
+                "按拍摄/创建时间",
+                "依拍攝/建立時間",
+                "By Date Taken / Created",
+            ),
+            Command::SortByDate,
+            KeySpec::None,
+        ),
+        kit.item(
+            tr(lang, "按文件大小", "依檔案大小", "By File Size"),
+            Command::SortBySize,
+            KeySpec::None,
+        ),
+    ];
+    let sort_title = tr(lang, "排序方式", "排序方式", "Sort By");
+    img.addItem(&kit.submenu(sort_title, &sort_items));
+    let tags_title = tr(lang, "标签", "標籤", "Tags");
+    let tag_items = vec![
+        kit.tag_item(
+            tr(lang, "红色", "紅色", "Red"),
+            Command::TagRed,
+            KeySpec::Combo("Cmd+1"),
+            1,
+        ),
+        kit.tag_item(
+            tr(lang, "橙色", "橙色", "Orange"),
+            Command::TagOrange,
+            KeySpec::Combo("Cmd+2"),
+            2,
+        ),
+        kit.tag_item(
+            tr(lang, "黄色", "黃色", "Yellow"),
+            Command::TagYellow,
+            KeySpec::Combo("Cmd+3"),
+            3,
+        ),
+        kit.tag_item(
+            tr(lang, "绿色", "綠色", "Green"),
+            Command::TagGreen,
+            KeySpec::Combo("Cmd+4"),
+            4,
+        ),
+        kit.tag_item(
+            tr(lang, "蓝色", "藍色", "Blue"),
+            Command::TagBlue,
+            KeySpec::Combo("Cmd+5"),
+            5,
+        ),
+        kit.tag_item(
+            tr(lang, "紫色", "紫色", "Purple"),
+            Command::TagPurple,
+            KeySpec::Combo("Cmd+6"),
+            6,
+        ),
+        kit.tag_item(
+            tr(lang, "灰色", "灰色", "Gray"),
+            Command::TagGray,
+            KeySpec::Combo("Cmd+7"),
+            7,
+        ),
+        kit.separator(mtm),
+        kit.item(
+            tr(lang, "未打标签筛选", "未標籤篩選", "Filter Untagged"),
+            Command::FilterUntagged,
+            KeySpec::None,
+        ),
+        kit.item(
+            tr(lang, "一键清除标签", "一鍵清除標籤", "Clear All Tags"),
+            Command::ClearTags,
+            KeySpec::None,
+        ),
+    ];
+    img.addItem(&kit.submenu(tags_title, &tag_items));
+    main.addItem(&kit.parent_item(img_title, &img));
 
     // 帮助
-    let help = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("帮助"));
-    help.addItem(&item("快捷键列表", Command::ShowShortcuts, "k", target));
-    main.addItem(&parent_item("帮助", &help));
+    let help_title = tr(lang, "帮助", "說明", "Help");
+    let help = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(help_title));
+    help.addItem(&kit.item(
+        tr(lang, "快捷键列表", "快捷鍵列表", "Keyboard Shortcuts"),
+        Command::ShowShortcuts,
+        KeySpec::Action(Action::ShowShortcuts, Some("Cmd+K")),
+    ));
+    main.addItem(&kit.parent_item(help_title, &help));
 
     main
 }
@@ -423,45 +809,130 @@ fn build_main_menu(target: &AnyObject) -> Retained<NSMenu> {
 /// 图片右键菜单。
 pub fn context_menu(target: &AnyObject, prefs: &Preferences) -> Retained<NSMenu> {
     let mtm = MainThreadMarker::new().unwrap();
-    let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str("图片操作"));
-    menu.addItem(&item_with_image(
-        "拷贝图像",
-        Command::CopyImage,
-        "",
-        menu_symbol("photo"),
+    let mut kit = MenuKit {
         target,
+        prefs,
+        lang: prefs.language,
+        used: HashSet::new(),
+        reserved: HashSet::new(),
+    };
+    let lang = kit.lang;
+    let menu = NSMenu::initWithTitle(
+        NSMenu::alloc(mtm),
+        &NSString::from_str(tr(lang, "图片操作", "圖片操作", "Image Actions")),
+    );
+    menu.addItem(&kit.item_with_image(
+        tr(lang, "拷贝图像", "拷貝圖像", "Copy Image"),
+        Command::CopyImage,
+        KeySpec::None,
+        menu_symbol("photo"),
     ));
-    let copy_subject = item("拷贝对象", Command::CopySubject, "", target);
+    let copy_subject = kit.item(
+        tr(lang, "拷贝对象", "拷貝物件", "Copy Subject"),
+        Command::CopySubject,
+        KeySpec::None,
+    );
     copy_subject.setEnabled(prefs.subject_lift_enabled);
     menu.addItem(&copy_subject);
-    let live_text = item("识别并复制文字", Command::LiveTextCopy, "", target);
+    let live_text = kit.item(
+        tr(
+            lang,
+            "识别并复制文字",
+            "辨識並複製文字",
+            "Recognize & Copy Text",
+        ),
+        Command::LiveTextCopy,
+        KeySpec::None,
+    );
     live_text.setEnabled(prefs.ocr_enabled);
     menu.addItem(&live_text);
-    menu.addItem(&item("钉在桌面", Command::OpenPin, "", target));
-    menu.addItem(&submenu(
-        "标签",
-        &[
-            tag_item("红色", Command::TagRed, "", 1, target),
-            tag_item("橙色", Command::TagOrange, "", 2, target),
-            tag_item("黄色", Command::TagYellow, "", 3, target),
-            tag_item("绿色", Command::TagGreen, "", 4, target),
-            tag_item("蓝色", Command::TagBlue, "", 5, target),
-            tag_item("紫色", Command::TagPurple, "", 6, target),
-            tag_item("灰色", Command::TagGray, "", 7, target),
-        ],
+    menu.addItem(&kit.item(
+        tr(lang, "钉在桌面", "釘在桌面", "Pin to Desktop"),
+        Command::OpenPin,
+        KeySpec::None,
     ));
-    menu.addItem(&separator(mtm));
-    menu.addItem(&item("向左旋转", Command::RotateLeft, "", target));
-    menu.addItem(&item("向右旋转", Command::RotateRight, "", target));
-    menu.addItem(&item("裁剪", Command::Crop, "", target));
-    menu.addItem(&item("导出…", Command::Export, "", target));
-    menu.addItem(&separator(mtm));
-    menu.addItem(&item(
-        "在 Finder 中显示",
+    let tags_title = tr(lang, "标签", "標籤", "Tags");
+    let tag_items = vec![
+        kit.tag_item(
+            tr(lang, "红色", "紅色", "Red"),
+            Command::TagRed,
+            KeySpec::None,
+            1,
+        ),
+        kit.tag_item(
+            tr(lang, "橙色", "橙色", "Orange"),
+            Command::TagOrange,
+            KeySpec::None,
+            2,
+        ),
+        kit.tag_item(
+            tr(lang, "黄色", "黃色", "Yellow"),
+            Command::TagYellow,
+            KeySpec::None,
+            3,
+        ),
+        kit.tag_item(
+            tr(lang, "绿色", "綠色", "Green"),
+            Command::TagGreen,
+            KeySpec::None,
+            4,
+        ),
+        kit.tag_item(
+            tr(lang, "蓝色", "藍色", "Blue"),
+            Command::TagBlue,
+            KeySpec::None,
+            5,
+        ),
+        kit.tag_item(
+            tr(lang, "紫色", "紫色", "Purple"),
+            Command::TagPurple,
+            KeySpec::None,
+            6,
+        ),
+        kit.tag_item(
+            tr(lang, "灰色", "灰色", "Gray"),
+            Command::TagGray,
+            KeySpec::None,
+            7,
+        ),
+    ];
+    menu.addItem(&kit.submenu(tags_title, &tag_items));
+    menu.addItem(&kit.separator(mtm));
+    menu.addItem(&kit.item(
+        tr(lang, "向左旋转", "向左旋轉", "Rotate Left"),
+        Command::RotateLeft,
+        KeySpec::None,
+    ));
+    menu.addItem(&kit.item(
+        tr(lang, "向右旋转", "向右旋轉", "Rotate Right"),
+        Command::RotateRight,
+        KeySpec::None,
+    ));
+    menu.addItem(&kit.item(
+        tr(lang, "裁剪", "裁剪", "Crop"),
+        Command::Crop,
+        KeySpec::None,
+    ));
+    menu.addItem(&kit.item(
+        tr(lang, "导出…", "匯出…", "Export…"),
+        Command::Export,
+        KeySpec::None,
+    ));
+    menu.addItem(&kit.separator(mtm));
+    menu.addItem(&kit.item(
+        tr(
+            lang,
+            "在 Finder 中显示",
+            "在 Finder 中顯示",
+            "Reveal in Finder",
+        ),
         Command::RevealInFinder,
-        "",
-        target,
+        KeySpec::None,
     ));
-    menu.addItem(&item("移到废纸篓", Command::Delete, "", target));
+    menu.addItem(&kit.item(
+        tr(lang, "移到废纸篓", "移到垃圾桶", "Move to Trash"),
+        Command::Delete,
+        KeySpec::None,
+    ));
     menu
 }

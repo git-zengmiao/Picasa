@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::config::Language;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Action {
     Next,
@@ -145,6 +147,88 @@ impl Action {
             Self::RandomPage => "随机翻页",
             Self::ScrollMode => "连续滚动模式",
             Self::ShowShortcuts => "快捷键列表",
+        }
+    }
+
+    pub fn label_tw(self) -> &'static str {
+        match self {
+            Self::Next => "下一張",
+            Self::Previous => "上一張",
+            Self::First => "第一張",
+            Self::Last => "最後一張",
+            Self::ZoomIn => "放大",
+            Self::ZoomOut => "縮小",
+            Self::ZoomActual => "縮放到 1:1",
+            Self::ZoomFit => "縮放到適應視窗",
+            Self::CloseWindow => "關閉視窗",
+            Self::DeleteSilent => "靜默刪除",
+            Self::DeleteAsk => "刪除（詢問）",
+            Self::Slideshow => "投影片播放",
+            Self::PinToDesktop => "釘在桌面",
+            Self::RotateLeft => "向左旋轉",
+            Self::RotateRight => "向右旋轉",
+            Self::FlipVertical => "垂直翻轉",
+            Self::FlipHorizontal => "水平翻轉",
+            Self::Crop => "裁剪",
+            Self::ToggleFullscreen => "全螢幕",
+            Self::ToggleGallery => "縮圖列",
+            Self::ToggleSidebar => "側邊欄",
+            Self::ToggleThumbnails => "切換縮圖",
+            Self::ToggleHints => "操作提示",
+            Self::ToggleTagsView => "標籤",
+            Self::ToggleChrome => "隱藏/顯示介面",
+            Self::OpenSettings => "偏好設定",
+            Self::ShowInfo => "圖片資訊",
+            Self::CopyImage => "拷貝圖像",
+            Self::Paste => "貼上",
+            Self::RandomPage => "隨機翻頁",
+            Self::ScrollMode => "連續滾動模式",
+            Self::ShowShortcuts => "快捷鍵列表",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Next => "Next Image",
+            Self::Previous => "Previous Image",
+            Self::First => "First Image",
+            Self::Last => "Last Image",
+            Self::ZoomIn => "Zoom In",
+            Self::ZoomOut => "Zoom Out",
+            Self::ZoomActual => "Actual Size (1:1)",
+            Self::ZoomFit => "Fit to Window",
+            Self::CloseWindow => "Close Window",
+            Self::DeleteSilent => "Delete Silently",
+            Self::DeleteAsk => "Delete (Ask)",
+            Self::Slideshow => "Slideshow",
+            Self::PinToDesktop => "Pin to Desktop",
+            Self::RotateLeft => "Rotate Left",
+            Self::RotateRight => "Rotate Right",
+            Self::FlipVertical => "Flip Vertical",
+            Self::FlipHorizontal => "Flip Horizontal",
+            Self::Crop => "Crop",
+            Self::ToggleFullscreen => "Full Screen",
+            Self::ToggleGallery => "Thumbnail Bar",
+            Self::ToggleSidebar => "Sidebar",
+            Self::ToggleThumbnails => "Toggle Thumbnails",
+            Self::ToggleHints => "Hover Hints",
+            Self::ToggleTagsView => "Tags",
+            Self::ToggleChrome => "Show/Hide Interface",
+            Self::OpenSettings => "Preferences",
+            Self::ShowInfo => "Image Info",
+            Self::CopyImage => "Copy Image",
+            Self::Paste => "Paste",
+            Self::RandomPage => "Random Page",
+            Self::ScrollMode => "Continuous Scroll Mode",
+            Self::ShowShortcuts => "Keyboard Shortcuts",
+        }
+    }
+
+    pub fn label(self, lang: Language) -> &'static str {
+        match lang {
+            Language::SimplifiedChinese => self.label_zh(),
+            Language::TraditionalChinese => self.label_tw(),
+            Language::English => self.label_en(),
         }
     }
 

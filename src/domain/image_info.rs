@@ -137,19 +137,23 @@ impl ImageInfo {
         }
     }
 
-    pub fn aspect_ratio_label(&self) -> String {
+    pub fn aspect_ratio_label(&self, lang: crate::config::Language) -> String {
         if self.pixel_height == 0 {
             return "-".into();
         }
         let gcd = gcd(self.pixel_width, self.pixel_height).max(1);
         let w = self.pixel_width / gcd;
         let h = self.pixel_height / gcd;
-        let orientation = if w > h {
-            "横向"
-        } else if w < h {
-            "纵向"
-        } else {
-            "方形"
+        let orientation = match (w.cmp(&h), lang) {
+            (std::cmp::Ordering::Greater, crate::config::Language::SimplifiedChinese) => "横向",
+            (std::cmp::Ordering::Less, crate::config::Language::SimplifiedChinese) => "纵向",
+            (std::cmp::Ordering::Equal, crate::config::Language::SimplifiedChinese) => "方形",
+            (std::cmp::Ordering::Greater, crate::config::Language::TraditionalChinese) => "橫向",
+            (std::cmp::Ordering::Less, crate::config::Language::TraditionalChinese) => "縱向",
+            (std::cmp::Ordering::Equal, crate::config::Language::TraditionalChinese) => "方形",
+            (std::cmp::Ordering::Greater, crate::config::Language::English) => "Landscape",
+            (std::cmp::Ordering::Less, crate::config::Language::English) => "Portrait",
+            (std::cmp::Ordering::Equal, crate::config::Language::English) => "Square",
         };
         if w > 32 || h > 32 {
             let ratio = self.pixel_width as f64 / self.pixel_height as f64;

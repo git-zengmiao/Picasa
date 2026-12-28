@@ -28,7 +28,8 @@ use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSData, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSURL,
 };
 
 use crate::config::{
@@ -148,6 +149,8 @@ struct AppDelegateIvars {
     pending_thumbs: RefCell<Vec<ThumbKey>>,
     /// 最近一次状态提示（OCR 等异步操作的即时反馈）。
     status: RefCell<Option<String>>,
+    /// 状态提示的自动清除定时器（Common Modes，菜单/跟踪期间也会触发）。
+    status_timer: RefCell<Option<Retained<NSTimer>>>,
     /// 当前操作提示视图（用于交互时淡入与静止后淡出）。
     hints_view: RefCell<Option<Retained<NSView>>>,
     hints_sig: Cell<u64>,
@@ -287,7 +290,8 @@ define_class!(
             #[allow(deprecated)]
             app.activateIgnoringOtherApps(true);
 
-            setup_main_menu(self);
+            let prefs = self.ivars().runtime.borrow().prefs.clone();
+            setup_main_menu(self, &prefs);
             self.apply_ai_menu_state();
             self.start_fs_timer();
 
@@ -425,6 +429,22 @@ define_class!(
             self.refresh_overlays();
         }
 
+        #[unsafe(method(windowDidExitFullScreen:))]
+        fn window_did_exit_fullscreen(&self, _notification: &NSNotification) {
+            // 退出全屏（含 Esc / 绿色按钮 / 再次触发命令）时恢复沉浸前隐藏的面板。
+            let was_immersive = {
+                let mut rt = self.ivars().runtime.borrow_mut();
+                let was = rt.immersive;
+                rt.immersive = false;
+                was
+            };
+            if was_immersive {
+                self.reapply_layout();
+                self.refresh_overlays();
+                self.redraw();
+            }
+        }
+
         #[unsafe(method(windowDidMove:))]
         fn window_did_move(&self, notification: &NSNotification) {
             let Some(win) = notification
@@ -537,6 +557,7 @@ define_class!(
 
         #[unsafe(method(clearStatus:))]
         fn clear_status(&self, _timer: &AnyObject) {
+            *self.ivars().status_timer.borrow_mut() = None;
             *self.ivars().status.borrow_mut() = None;
             self.update_title();
         }
@@ -807,6 +828,7 @@ impl PicasaAppDelegate {
             thumb_cache: RefCell::new(ThumbCache::new()),
             pending_thumbs: RefCell::new(Vec::new()),
             status: RefCell::new(None),
+            status_timer: RefCell::new(None),
             hints_view: RefCell::new(None),
             hints_sig: Cell::new(0),
             hints_timer: RefCell::new(None),
@@ -1072,24 +1094,57 @@ impl PicasaAppDelegate {
 
     /// 底部缩略图栏可见时的方向键：左右（以及上下）切换图片，翻页键跳跃一屏。
     fn navigate_strip_key(&self, key: &str) {
-        let (len, cur, page) = {
+        let (len, cur, page, loop_enabled) = {
             let rt = self.ivars().runtime.borrow();
             let page = (rt.layout.window.width / bar_step(rt.prefs.thumbnail_size))
                 .floor()
                 .max(1.0) as usize;
-            (rt.collection.entries.len(), rt.collection.index, page)
+            (
+                rt.collection.entries.len(),
+                rt.collection.index,
+                page,
+                rt.collection.loop_enabled,
+            )
         };
         if len == 0 {
             return;
         }
         let cur = cur.min(len - 1);
         let target = match key {
-            "Left" | "Up" => cur.saturating_sub(1),
-            "Right" | "Down" => (cur + 1).min(len - 1),
+            "Left" | "Up" => match cur.checked_sub(1) {
+                Some(prev) => prev,
+                None if loop_enabled => len - 1,
+                None => cur,
+            },
+            "Right" | "Down" => {
+                if cur + 1 < len {
+                    cur + 1
+                } else if loop_enabled {
+                    0
+                } else {
+                    cur
+                }
+            }
             "Home" => 0,
             "End" => len - 1,
-            "PageUp" => cur.saturating_sub(page),
-            "PageDown" => (cur + page).min(len - 1),
+            "PageUp" => {
+                if cur > page {
+                    cur - page
+                } else if loop_enabled {
+                    len.saturating_sub(1).min(cur + len - page)
+                } else {
+                    0
+                }
+            }
+            "PageDown" => {
+                if cur + page < len {
+                    cur + page
+                } else if loop_enabled {
+                    (cur + page) % len
+                } else {
+                    len - 1
+                }
+            }
             _ => cur,
         };
         if target != cur {
@@ -1901,8 +1956,13 @@ impl PicasaAppDelegate {
         if let Some(win) = self.ivars().runtime.borrow().window.clone() {
             win.setTitle(&NSString::from_str(&format!("Picasa — {text}")));
         }
-        unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+        if let Some(old) = self.ivars().status_timer.borrow_mut().take() {
+            old.invalidate();
+        }
+        // 用 Common Modes 加入主 runloop：菜单跟踪或鼠标拖拽期间定时器仍会触发，
+        // 避免状态文字长时间停留在标题栏（默认模式在跟踪期间被挂起）。
+        let timer = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                 3.0,
                 self,
                 objc2::sel!(clearStatus:),
@@ -1910,6 +1970,8 @@ impl PicasaAppDelegate {
                 false,
             )
         };
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+        *self.ivars().status_timer.borrow_mut() = Some(timer);
     }
 
     /// 后台任务结果落地（由定时器在主线程调用）。
@@ -1984,12 +2046,15 @@ impl PicasaAppDelegate {
                         rt.zoom_override = mode;
                         rt.free_zoom = free;
                     }
+                    rt.last_error = None;
                     if rt.slideshow_active {
                         // 幻灯片始终按适应窗口展示，不受用户全局缩放模式影响。
                         rt.zoom_override = Some(ZoomMode::FitWindow);
                         rt.free_zoom = None;
+                        rt.edit = EditState::default();
+                    } else if let Err(e) = rt.restore_saved_edit() {
+                        rt.last_error = Some(e.to_string());
                     }
-                    rt.last_error = None;
                     if let Some(size) = content_size {
                         rt.apply_layout(
                             Rect::new(0.0, 0.0, size.width, size.height),
@@ -1997,6 +2062,24 @@ impl PicasaAppDelegate {
                             backing,
                         );
                     }
+                    decode_done = true;
+                }
+                Ok(Payload::DecodeFailed { path, message }) => {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if rt.collection.current_path().as_deref() != Some(path.as_path()) {
+                        // 过期失败结果（已切到别的图片），忽略。
+                        continue;
+                    }
+                    if rt.crop_blocks_decode(&path) {
+                        continue;
+                    }
+                    rt.decoded = None;
+                    rt.original = None;
+                    rt.edit = EditState::default();
+                    rt.reset_for_new_image();
+                    rt.detail_generation = rt.detail_generation.wrapping_add(1);
+                    rt.last_error = Some(message);
+                    rt.needs_redraw = true;
                     decode_done = true;
                 }
                 Ok(Payload::Detail {
@@ -2060,9 +2143,18 @@ impl PicasaAppDelegate {
                 }
                 Ok(Payload::Subject(image)) => {
                     if let Err(e) = clipboard::copy_image(&image.0) {
-                        self.set_status(&format!("拷贝对象失败：{e}"));
+                        let prefix = self.ui_text(
+                            "拷贝对象失败：",
+                            "拷貝物件失敗：",
+                            "Copy subject failed: ",
+                        );
+                        self.set_status(&format!("{prefix}{e}"));
                     } else {
-                        self.set_status("已拷贝对象到剪贴板");
+                        self.set_status(self.ui_text(
+                            "已拷贝对象到剪贴板",
+                            "已拷貝物件到剪貼簿",
+                            "Subject copied to clipboard",
+                        ));
                     }
                 }
                 Ok(Payload::EditedImage {
@@ -2250,6 +2342,8 @@ impl PicasaAppDelegate {
             current_color_tag,
             empty,
             crop_active,
+            last_error,
+            immersive,
         ) = {
             let rt = self.ivars().runtime.borrow();
             (
@@ -2274,19 +2368,22 @@ impl PicasaAppDelegate {
                     .unwrap_or(0),
                 rt.collection.entries.is_empty(),
                 rt.crop_active,
+                rt.last_error.clone(),
+                rt.immersive,
             )
         };
         let lang = lang_code(prefs.language);
         // 幻灯片播放时进入沉浸演示：隐藏侧栏/信息面板/缩略图/工具栏与提示。
         // 裁剪编辑时隐藏侧栏/信息面板/缩略图栏，使图片与四角调节柄占据完整画布。
-        let sidebar_visible = sidebar_visible && !slideshow_active && !crop_active;
+        let sidebar_visible = sidebar_visible && !slideshow_active && !crop_active && !immersive;
         // 关闭「自动隐藏标题栏与工具条」时，chrome 常驻显示，单击画布不再切换。
         let chrome_visible = if prefs.auto_hide_chrome {
             chrome_visible
         } else {
             true
         };
-        let toolbar_visible = chrome_visible && prefs.show_toolbar && !slideshow_active;
+        let toolbar_visible =
+            chrome_visible && prefs.show_toolbar && !slideshow_active && !immersive;
         if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
             win.setTitlebarAppearsTransparent(
                 !prefs.fixed_titlebar && !chrome_visible && !slideshow_active,
@@ -2295,9 +2392,13 @@ impl PicasaAppDelegate {
         let panel_visible = (info_visible || prefs.tags_panel_visible)
             && info.is_some()
             && !slideshow_active
-            && !crop_active;
-        let bar_visible =
-            prefs.show_bottom_thumbnails && !empty && !slideshow_active && !crop_active;
+            && !crop_active
+            && !immersive;
+        let bar_visible = prefs.show_bottom_thumbnails
+            && !empty
+            && !slideshow_active
+            && !crop_active
+            && !immersive;
         let left = if sidebar_visible { SIDEBAR_WIDTH } else { 0.0 };
         let right = if panel_visible { INFO_PANEL_WIDTH } else { 0.0 };
         let bar_h = if bar_visible {
@@ -2479,7 +2580,7 @@ impl PicasaAppDelegate {
                 if sig != self.ivars().toolbar_sig.get()
                     || self.ivars().toolbar_view.borrow().is_none()
                 {
-                    let toolbar = build_toolbar(self, w, state);
+                    let toolbar = build_toolbar(self, w, state, prefs.language);
                     toolbar.setFrame(frame);
                     if let Some(old) = self.ivars().toolbar_view.borrow_mut().take() {
                         unsafe { old.removeFromSuperview() };
@@ -2602,13 +2703,40 @@ impl PicasaAppDelegate {
             self.ivars().slideshow_hud_sig.set(0);
         }
 
-        // ---- 空状态提示 ----
-        if empty {
-            let text = if folder.is_some() {
-                "此文件夹中没有可显示的图片"
-            } else {
-                "从左侧打开图片或文件夹开始浏览"
-            };
+        // ---- 空状态 / 解码失败提示 ----
+        // 文件夹为空时提示无可显示图片；有图片但当前解码失败（损坏/不受支持）时
+        // 明确告知用户，而不是只留一片空白让用户误以为仍在加载。
+        let state_message: Option<String> = if empty {
+            Some(
+                match (folder.is_some(), prefs.language) {
+                    (true, Language::SimplifiedChinese) => "此文件夹中没有可显示的图片",
+                    (true, Language::TraditionalChinese) => "此資料夾中沒有可顯示的圖片",
+                    (true, Language::English) => "No displayable images in this folder",
+                    (false, Language::SimplifiedChinese) => "从左侧打开图片或文件夹开始浏览",
+                    (false, Language::TraditionalChinese) => "從左側開啟圖片或資料夾開始瀏覽",
+                    (false, Language::English) => {
+                        "Open an image or folder from the sidebar to start"
+                    }
+                }
+                .to_owned(),
+            )
+        } else if info.is_none() && last_error.is_some() {
+            Some(
+                match prefs.language {
+                    Language::SimplifiedChinese => "无法显示此图片（文件可能已损坏或格式不受支持）",
+                    Language::TraditionalChinese => {
+                        "無法顯示此圖片（檔案可能已損壞或格式不受支援）"
+                    }
+                    Language::English => {
+                        "Cannot display this image (the file may be corrupted or unsupported)"
+                    }
+                }
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+        if let Some(text) = state_message.as_deref() {
             let existing = self.ivars().empty_view.borrow().clone();
             let same_text = existing
                 .as_ref()
@@ -2625,7 +2753,7 @@ impl PicasaAppDelegate {
                 label.setTextColor(Some(&color));
                 label.setAlignment(objc2_app_kit::NSTextAlignment::Center);
                 label.setDrawsBackground(false);
-                let lw = (canvas_w - 40.0).clamp(120.0, 420.0);
+                let lw = (canvas_w - 40.0).clamp(120.0, 520.0);
                 label.setFrame(NSRect::new(
                     NSPoint::new(
                         left + (canvas_w - lw) / 2.0,
@@ -2636,7 +2764,7 @@ impl PicasaAppDelegate {
                 content.addSubview(&label);
                 *self.ivars().empty_view.borrow_mut() = Some(label.into_super().into_super());
             } else if let Some(label) = self.ivars().empty_view.borrow().as_ref() {
-                let lw = (canvas_w - 40.0).clamp(120.0, 420.0);
+                let lw = (canvas_w - 40.0).clamp(120.0, 520.0);
                 label.setFrame(NSRect::new(
                     NSPoint::new(
                         left + (canvas_w - lw) / 2.0,
@@ -2888,7 +3016,11 @@ impl PicasaAppDelegate {
             }
             return;
         }
-        if slot.is_some() {
+        if let Some(item) = slot.as_ref() {
+            // 已存在时只重建菜单（语言切换等场景需要同步文案）。
+            let prefs = self.ivars().runtime.borrow().prefs.clone();
+            let menu = status_bar_menu(self, &prefs);
+            item.setMenu(Some(&menu));
             return;
         }
         let mtm = self.mtm();
@@ -2911,7 +3043,8 @@ impl PicasaAppDelegate {
             button.setToolTip(Some(&NSString::from_str("Picasa")));
         }
         // 系统菜单栏在 accessory 策略下不会出现，状态项菜单承载完整命令集。
-        let menu = status_bar_menu(self, self.language());
+        let prefs = self.ivars().runtime.borrow().prefs.clone();
+        let menu = status_bar_menu(self, &prefs);
         item.setMenu(Some(&menu));
         *slot = Some(item);
     }
@@ -3604,7 +3737,16 @@ impl PicasaAppDelegate {
                 // 重入 panic（跨 ObjC 回调边界会 abort，表现为全屏即闪退）。
                 let win = self.ivars().runtime.borrow().window.clone();
                 if let Some(win) = win {
+                    let entering = !win.styleMask().contains(NSWindowStyleMask::FullScreen);
+                    if entering {
+                        // 沉浸式「全屏浏览」：进入全屏时同时隐藏侧栏/信息/缩略图/工具栏，
+                        // 退出全屏由 windowDidExitFullScreen: 恢复。
+                        self.ivars().runtime.borrow_mut().immersive = true;
+                    }
                     win.toggleFullScreen(None);
+                    self.reapply_layout();
+                    self.refresh_overlays();
+                    self.redraw();
                 }
             }
             Command::HideUi => {
@@ -3696,6 +3838,15 @@ impl PicasaAppDelegate {
                 } else {
                     None
                 };
+                if is_rotate {
+                    // 先把内存原图渲染成独立位图：PNG/JPEG 的 CGImage 可能仍以懒加载方式
+                    // 引用磁盘文件，若先写入方向信息（文件被原子替换/字节偏移变化），
+                    // 随后再对原图做 Core Image 变换会解码出全黑像素。
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    if let Some(original) = rt.original.clone() {
+                        rt.original = Some(imageio::materialize_image(&original));
+                    }
+                }
                 if let Some(path) = rotate_path.as_ref() {
                     let q_old = self
                         .ivars()
@@ -3761,6 +3912,8 @@ impl PicasaAppDelegate {
                         // 此处仍持有 runtime.borrow_mut()，不能调用会再次 borrow 的
                         // show_error / ui_text；先收集消息，出作用域再弹框。
                         edit_error = Some(format!("{edit_fail_prefix}{e}"));
+                    } else {
+                        rt.remember_edit();
                     }
                     rt.set_zoom_override(ZoomMode::FitWindow, backing);
                 }
@@ -3867,7 +4020,11 @@ impl PicasaAppDelegate {
             }
             Command::CopySubject => {
                 if !self.ivars().runtime.borrow().prefs.subject_lift_enabled {
-                    self.set_status("主体抠取已在偏好设置中关闭");
+                    self.set_status(self.ui_text(
+                        "主体抠取已在偏好设置中关闭",
+                        "主體去背已在偏好設定中關閉",
+                        "Subject lift is disabled in settings",
+                    ));
                     return;
                 }
                 let img = self
@@ -3878,7 +4035,11 @@ impl PicasaAppDelegate {
                     .as_ref()
                     .map(|d| d.image.clone());
                 if let Some(img) = img {
-                    self.set_status("正在拷贝对象…");
+                    self.set_status(self.ui_text(
+                        "正在拷贝对象…",
+                        "正在拷貝物件…",
+                        "Copying subject…",
+                    ));
                     self.start_subject_shimmer();
                     let send = async_tasks::SendImage(img);
                     async_tasks::spawn_batch(&self.ivars().tasks, move || {
@@ -3889,12 +4050,16 @@ impl PicasaAppDelegate {
                         ]
                     });
                 } else {
-                    self.set_status("当前没有图片");
+                    self.set_status(self.ui_text("当前没有图片", "目前沒有圖片", "No image"));
                 }
             }
             Command::LiveTextCopy => {
                 if !self.ivars().runtime.borrow().prefs.ocr_enabled {
-                    self.set_status("文字识别已在偏好设置中关闭");
+                    self.set_status(self.ui_text(
+                        "文字识别已在偏好设置中关闭",
+                        "文字辨識已在偏好設定中關閉",
+                        "Live Text is disabled in settings",
+                    ));
                     return;
                 }
                 let img = self
@@ -3905,7 +4070,11 @@ impl PicasaAppDelegate {
                     .as_ref()
                     .map(|d| d.image.clone());
                 if let Some(img) = img {
-                    self.set_status("正在识别文字…");
+                    self.set_status(self.ui_text(
+                        "正在识别文字…",
+                        "正在辨識文字…",
+                        "Recognizing text…",
+                    ));
                     let send = async_tasks::SendImage(img);
                     async_tasks::spawn_batch(&self.ivars().tasks, move || {
                         vec![
@@ -3915,7 +4084,7 @@ impl PicasaAppDelegate {
                         ]
                     });
                 } else {
-                    self.set_status("当前没有图片");
+                    self.set_status(self.ui_text("当前没有图片", "目前沒有圖片", "No image"));
                 }
             }
             Command::Slideshow => self.toggle_slideshow(),
@@ -4077,7 +4246,7 @@ impl PicasaAppDelegate {
                 };
                 rt.save_prefs();
                 drop(rt);
-                self.refresh_overlays();
+                self.apply_language_change();
             }
             Command::HdrModeCycle => {
                 let mut rt = self.ivars().runtime.borrow_mut();
@@ -4103,7 +4272,7 @@ impl PicasaAppDelegate {
                         self.apply_theme();
                         self.apply_global_hotkey();
                         self.apply_edr_to_viewer();
-                        self.apply_ai_menu_state();
+                        self.apply_language_change();
                         self.reload_current_for_hdr();
                         self.reapply_layout();
                         self.refresh_overlays();
@@ -4130,6 +4299,9 @@ impl PicasaAppDelegate {
     }
 
     fn handle_setting(&self, control: SettingControl, sender: &AnyObject) {
+        // 语言下拉会重建设置窗口：先记下宿主窗口，稍后关闭并用新语言重开。
+        let host_window = sender.downcast_ref::<NSView>().and_then(|v| v.window());
+        let mut language_changed = false;
         let screen = self.screen_rect();
         let backing = self.current_backing();
         let content_rect = self.content_rect();
@@ -4153,6 +4325,7 @@ impl PicasaAppDelegate {
         // AppKit 重入/模态事件循环会撞上 RefCell 的独占借用而 panic。
         let mut invalid_hotkey = false;
         let mut dock_policy_changed = false;
+        let mut rescan_current = false;
         {
             let mut rt = self.ivars().runtime.borrow_mut();
             match control {
@@ -4163,6 +4336,7 @@ impl PicasaAppDelegate {
                             Language::TraditionalChinese,
                             Language::English,
                         ][i.min(2)];
+                        language_changed = true;
                     }
                 }
                 SettingControl::Theme => {
@@ -4310,6 +4484,7 @@ impl PicasaAppDelegate {
                 SettingControl::RecursiveSubfolders => {
                     if let Some(v) = checkbox() {
                         rt.prefs.recursive_subfolders = v;
+                        rescan_current = true;
                     }
                 }
                 SettingControl::ScrollEnhance => {
@@ -4490,6 +4665,27 @@ impl PicasaAppDelegate {
         if dock_policy_changed {
             self.schedule_dock_icon_policy();
         }
+        if rescan_current {
+            // 切换「穿透子文件夹」后立即按新范围重扫当前文件夹，而不是等用户重开文件夹。
+            let folder = self.ivars().runtime.borrow().collection.folder.clone();
+            if let Some(folder) = folder {
+                {
+                    let mut rt = self.ivars().runtime.borrow_mut();
+                    let current = rt.collection.current_path();
+                    let entries = rt.scan_folder(&folder);
+                    rt.rebuild_collection(Some(folder), entries);
+                    if let Some(path) = current {
+                        rt.collection.jump_to(&path);
+                    }
+                    rt.last_error = if rt.collection.entries.is_empty() {
+                        Some("此文件夹中没有可显示的图片".into())
+                    } else {
+                        None
+                    };
+                }
+                self.request_decode();
+            }
+        }
         if invalid_hotkey {
             self.show_error(self.ui_text(
                 "快捷键注册失败：请使用「修饰键+字母」形式且未被系统占用",
@@ -4539,11 +4735,43 @@ impl PicasaAppDelegate {
         ) {
             self.request_decode();
         }
-        self.redraw();
-        self.refresh_overlays();
+        if language_changed {
+            self.apply_language_change();
+        } else {
+            self.redraw();
+            self.refresh_overlays();
+        }
+        if language_changed {
+            // 关闭旧语言下的设置窗口并立即用新语言重开，保持同一操作位置。
+            if let Some(win) = host_window {
+                win.close();
+                self.ivars()
+                    .auxiliary_windows
+                    .borrow_mut()
+                    .retain(|w| w != &win);
+            }
+            let prefs = self.ivars().runtime.borrow().prefs.clone();
+            let win = build_settings_window(&prefs, self);
+            self.ivars().auxiliary_windows.borrow_mut().push(win);
+        }
         if matches!(control, SettingControl::ShowHints)
             && self.ivars().runtime.borrow().prefs.show_hints
         {
+            self.show_hints();
+        }
+    }
+
+    /// 语言切换后刷新所有依赖当前语言的界面：主菜单（含快捷键）、状态栏菜单、
+    /// 工具栏、侧栏、信息面板、空状态与提示。
+    fn apply_language_change(&self) {
+        let prefs = self.ivars().runtime.borrow().prefs.clone();
+        setup_main_menu(self, &prefs);
+        self.apply_ai_menu_state();
+        self.sync_status_item();
+        self.reapply_layout();
+        self.refresh_overlays();
+        self.redraw();
+        if prefs.show_hints {
             self.show_hints();
         }
     }
@@ -5497,8 +5725,13 @@ define_class!(
                 // 借用释放之后调用，避免 RefCell 重入 panic。
                 match action {
                     DoubleClickAction::Fullscreen => {
-                        if let Some(win) = self.window() {
-                            win.toggleFullScreen(None);
+                        // 与菜单「全屏浏览」一致：走命令分发以获得沉浸式全屏与退出恢复。
+                        if let Some(delegate) = self
+                            .window()
+                            .and_then(|w| w.delegate())
+                            .and_then(|d| d.downcast::<PicasaAppDelegate>().ok())
+                        {
+                            delegate.handle_command(Command::Fullscreen);
                         }
                     }
                     DoubleClickAction::Close => {

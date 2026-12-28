@@ -285,7 +285,7 @@ fn build_sections(info: &ImageInfo, prefs: &Preferences) -> Vec<Section> {
     ));
     let dimensions_label = match prefs.display_unit {
         DisplayUnit::Pixel => tr(lang, "像素尺寸", "像素尺寸", "Dimensions"),
-        DisplayUnit::Point => tr(lang, "显示尺寸", "顯示尺寸", "View size"),
+        DisplayUnit::Point => tr(lang, "1:1 显示尺寸", "1:1 顯示尺寸", "1:1 Size"),
     };
     file_rows.push((
         dimensions_label.into(),
@@ -298,7 +298,7 @@ fn build_sections(info: &ImageInfo, prefs: &Preferences) -> Vec<Section> {
     file_rows.push((
         tr(lang, "宽高比", "寬高比", "Aspect ratio").into(),
         match info.aspect_ratio_value() {
-            Some(v) => format!("{} ({:.3}:1)", info.aspect_ratio_label(), v),
+            Some(v) => format!("{} ({:.3}:1)", info.aspect_ratio_label(lang), v),
             None => "-".into(),
         },
     ));

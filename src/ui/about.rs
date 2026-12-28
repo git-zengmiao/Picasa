@@ -128,34 +128,55 @@ pub fn build_launch_guide(prefs: &Preferences, target: &AnyObject) -> Retained<N
 /// 快捷键列表窗口（按 K 打开，可自定义）。
 pub fn build_shortcuts_window(prefs: &Preferences, target: &AnyObject) -> Retained<NSWindow> {
     let mtm = MainThreadMarker::new().unwrap();
+    let lang = prefs.language;
+    let loc = |zh: &'static str, tw: &'static str, en: &'static str| match lang {
+        Language::SimplifiedChinese => zh,
+        Language::TraditionalChinese => tw,
+        Language::English => en,
+    };
     let rows = default_shortcuts();
-    let h = (rows.len() as f64 * 18.0 + 80.0).min(760.0);
-    let win = centered_window(mtm, "快捷键", 420.0, h);
+    // 底部预留 60pt 给“关闭”按钮，避免最后几行与按钮重叠。
+    let h = rows.len() as f64 * 18.0 + 116.0;
+    let win = centered_window(mtm, loc("快捷键", "快捷鍵", "Keyboard Shortcuts"), 420.0, h);
     let content = win.contentView().unwrap();
     let header = unsafe {
-        NSTextField::labelWithString(&NSString::from_str("快捷键（可在偏好设置中自定义）"), mtm)
+        NSTextField::labelWithString(
+            &NSString::from_str(loc(
+                "快捷键（可在偏好设置中自定义）",
+                "快捷鍵（可在偏好設定中自訂）",
+                "Keyboard shortcuts (customizable in Preferences)",
+            )),
+            mtm,
+        )
     };
     header.setFrame(NSRect::new(
         NSPoint::new(16.0, h - 36.0),
-        NSSize::new(380.0, 24.0),
+        NSSize::new(388.0, 24.0),
     ));
     unsafe { content.addSubview(&header) };
     for (i, (action, combo)) in rows.iter().enumerate() {
-        let text = format!(
-            "{:16} {}",
-            action.label_zh(),
-            prefs.shortcut(*action).unwrap_or(combo)
-        );
-        let field = unsafe { NSTextField::labelWithString(&NSString::from_str(&text), mtm) };
-        field.setFrame(NSRect::new(
-            NSPoint::new(20.0, h - 60.0 - i as f64 * 18.0),
-            NSSize::new(380.0, 18.0),
+        // 两列固定布局：CJK 标签与拉丁字符宽度不同，用格式补空格无法对齐。
+        let y = h - 60.0 - i as f64 * 18.0;
+        let label =
+            unsafe { NSTextField::labelWithString(&NSString::from_str(action.label(lang)), mtm) };
+        label.setFrame(NSRect::new(NSPoint::new(20.0, y), NSSize::new(170.0, 18.0)));
+        label.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(11.5)));
+        unsafe { content.addSubview(&label) };
+        let keys = unsafe {
+            NSTextField::labelWithString(
+                &NSString::from_str(prefs.shortcut(*action).unwrap_or(combo)),
+                mtm,
+            )
+        };
+        keys.setFrame(NSRect::new(
+            NSPoint::new(200.0, y),
+            NSSize::new(204.0, 18.0),
         ));
-        field.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(11.5)));
-        unsafe { content.addSubview(&field) };
+        keys.setFont(Some(&objc2_app_kit::NSFont::systemFontOfSize(11.5)));
+        unsafe { content.addSubview(&keys) };
     }
     content.addSubview(&make_button(
-        "关闭",
+        loc("关闭", "關閉", "Close"),
         Command::CloseWindow,
         16.0,
         16.0,

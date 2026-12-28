@@ -16,8 +16,17 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
+use crate::config::Language;
 use crate::platform::menu::Command;
 use crate::ui::glass::glass_pill;
+
+fn tr(lang: Language, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
+    match lang {
+        Language::SimplifiedChinese => zh,
+        Language::TraditionalChinese => tw,
+        Language::English => en,
+    }
+}
 
 /// 工具栏高度（点）。
 pub const TOOLBAR_HEIGHT: f64 = 36.0;
@@ -169,7 +178,12 @@ fn cluster_width(cluster: &[(Retained<NSView>, f64)]) -> f64 {
 
 /// 构建工具栏（宽度与窗口同宽；左中右分布，窄窗口自动顺序排布）。
 /// 按钮动作由 AppDelegate.menuAction: 分发。
-pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Retained<NSView> {
+pub fn build_toolbar(
+    target: &AnyObject,
+    width: f64,
+    state: ToolbarState,
+    lang: Language,
+) -> Retained<NSView> {
     let mtm = MainThreadMarker::new().unwrap();
     let width = width.max(120.0);
     let root = NSView::initWithFrame(
@@ -178,47 +192,77 @@ pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Ret
     );
 
     let sidebar = [icon_toggle(
-        "侧边栏",
+        tr(lang, "侧边栏", "側邊欄", "Sidebar"),
         "sidebar.left",
         Command::ToggleSidebar,
         state.sidebar,
     )];
     let open = [
-        icon("打开图片", "photo", Command::OpenFile),
-        icon("打开文件夹", "folder", Command::OpenFolder),
+        icon(
+            tr(lang, "打开图片", "開啟圖片", "Open Image"),
+            "photo",
+            Command::OpenFile,
+        ),
+        icon(
+            tr(lang, "打开文件夹", "開啟資料夾", "Open Folder"),
+            "folder",
+            Command::OpenFolder,
+        ),
     ];
     let zoom = [
         text("1:1", Command::ActualSize, 34.0),
         icon(
-            "适应窗口",
+            tr(lang, "适应窗口", "適應視窗", "Fit to Window"),
             "arrow.up.left.and.arrow.down.right",
             Command::FitWindow,
         ),
     ];
     let transform = [
-        icon("向左旋转", "rotate.left", Command::RotateLeft),
-        icon("向右旋转", "rotate.right", Command::RotateRight),
         icon(
-            "水平翻转",
+            tr(lang, "向左旋转", "向左旋轉", "Rotate Left"),
+            "rotate.left",
+            Command::RotateLeft,
+        ),
+        icon(
+            tr(lang, "向右旋转", "向右旋轉", "Rotate Right"),
+            "rotate.right",
+            Command::RotateRight,
+        ),
+        icon(
+            tr(lang, "水平翻转", "水平翻轉", "Flip Horizontal"),
             "arrow.left.and.right.righttriangle.left.righttriangle.right",
             Command::FlipHorizontal,
         ),
         icon(
-            "垂直翻转",
+            tr(lang, "垂直翻转", "垂直翻轉", "Flip Vertical"),
             "arrow.up.and.down.righttriangle.up.righttriangle.down",
             Command::FlipVertical,
         ),
     ];
     let edit = [
-        icon_toggle("裁剪", "crop", Command::Crop, state.cropping),
-        icon("导出", "square.and.arrow.up", Command::Export),
+        icon_toggle(
+            tr(lang, "裁剪", "裁剪", "Crop"),
+            "crop",
+            Command::Crop,
+            state.cropping,
+        ),
+        icon(
+            tr(lang, "导出", "匯出", "Export"),
+            "square.and.arrow.up",
+            Command::Export,
+        ),
     ];
     let mut tools = vec![
         icon_toggle(
             if state.playing {
-                "幻灯片播放中（Esc 结束）"
+                tr(
+                    lang,
+                    "幻灯片播放中（Esc 结束）",
+                    "投影片播放中（Esc 結束）",
+                    "Slideshow (Esc to stop)",
+                )
             } else {
-                "幻灯片播放"
+                tr(lang, "幻灯片播放", "投影片播放", "Slideshow")
             },
             if state.playing {
                 "play.rectangle.fill"
@@ -228,21 +272,43 @@ pub fn build_toolbar(target: &AnyObject, width: f64, state: ToolbarState) -> Ret
             Command::Slideshow,
             state.playing,
         ),
-        icon("钉在桌面", "pin", Command::OpenPin),
+        icon(
+            tr(lang, "钉在桌面", "釘在桌面", "Pin to Desktop"),
+            "pin",
+            Command::OpenPin,
+        ),
     ];
     if state.ocr_button {
-        tools.push(icon("识别文字", "text.viewfinder", Command::LiveTextCopy));
+        tools.push(icon(
+            tr(lang, "识别文字", "辨識文字", "Recognize Text"),
+            "text.viewfinder",
+            Command::LiveTextCopy,
+        ));
     }
     let panels = [
         icon_toggle(
-            "缩略图栏",
+            tr(lang, "缩略图栏", "縮圖列", "Thumbnails"),
             "rectangle.grid.1x2",
             Command::ToggleThumbnails,
             state.thumbnails,
         ),
-        icon_toggle("标签", "tag", Command::ToggleTagsView, state.tags),
-        icon_toggle("图片信息", "info.circle", Command::ShowInfo, state.info),
-        icon("设置", "gearshape", Command::Settings),
+        icon_toggle(
+            tr(lang, "标签", "標籤", "Tags"),
+            "tag",
+            Command::ToggleTagsView,
+            state.tags,
+        ),
+        icon_toggle(
+            tr(lang, "图片信息", "圖片資訊", "Image Info"),
+            "info.circle",
+            Command::ShowInfo,
+            state.info,
+        ),
+        icon(
+            tr(lang, "设置", "設定", "Settings"),
+            "gearshape",
+            Command::Settings,
+        ),
     ];
 
     let left = cluster(&[&sidebar[..], &open[..]], target);

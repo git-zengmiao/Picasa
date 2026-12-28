@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use crate::config::HdrMode;
 use crate::domain::edit::{ExportFormat, ExportOptions};
@@ -1608,7 +1608,36 @@ pub fn write_orientation(path: &Path, orientation: u8) -> Result<()> {
         ));
     };
     if out != data {
-        std::fs::write(path, &out)?;
+        write_bytes_atomic(path, &out)?;
+    }
+    Ok(())
+}
+
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// 原子替换文件内容：先写同目录临时文件再 `rename` 覆盖目标。
+///
+/// 直接 `fs::write` 会先截断文件，正在绘制/解码的 CGImage（可能映射自该文件）
+/// 会读到半截数据而闪出一帧空白/黑屏，其他并发读取者也可能读到损坏文件。
+/// 同目录同卷 rename 是原子的，旧 inode 对已打开句柄保持有效。
+fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".to_owned());
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.picasa-tmp-{}-{seq}", std::process::id()));
+    let res = (|| -> std::io::Result<()> {
+        std::fs::write(&tmp, bytes)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
     }
     Ok(())
 }

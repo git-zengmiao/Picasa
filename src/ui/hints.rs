@@ -110,7 +110,7 @@ fn info_lines(info: &ImageInfo, prefs: &Preferences) -> Vec<String> {
     out.push(format!(
         "{}: {}",
         if zh { "宽高比" } else { "Aspect" },
-        info.aspect_ratio_label()
+        info.aspect_ratio_label(prefs.language)
     ));
     if let Some((w, h)) = info.print_size_cm() {
         out.push(format!("Print: {:.2} × {:.2} cm", w, h));
