@@ -19,6 +19,12 @@
 
 界面是一套克制而专业的桌面工作区：左侧是 VS Code 风格的资源管理器边栏，顶部是浮动的 Liquid Glass 工具栏，右侧是独立的 EXIF 信息面板，底部是缩略图胶片栏，操作提示只在画布交互时淡入、静止时淡出。图片始终是视觉的中心。
 
+## 界面预览
+
+![Picasa 主界面（简体中文）](Snapshot_zh-CN.png)
+
+简体中文下的主工作区：左侧显示最近文件、最近文件夹与可展开的工作区目录树，顶部为浮动 Liquid Glass 工具栏，右侧为 EXIF / IPTC 信息面板，底部为缩略图胶片栏。可在偏好设置中切换简体中文、繁體中文与 English，[英文 README](README.md) 中附有英文界面截图。
+
 ## 核心亮点
 
 - **原生体验** — 支持 macOS 13+、Apple Silicon 与 Intel、Retina 屏幕；深色优先的界面搭配 Liquid Glass 工具栏胶囊。

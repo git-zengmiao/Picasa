@@ -19,6 +19,12 @@
 
 The interface is designed as a calm, professional workspace: a VS Code-style sidebar on the left, a floating Liquid Glass toolbar at the top, a dedicated EXIF panel on the right, a thumbnail strip along the bottom, and an unobtrusive gesture-hint card that appears only when you interact with the canvas. The image itself always stays at the center of attention.
 
+## Screenshot
+
+![Picasa main window in English](Snapshot_EN.png)
+
+The main workspace in English: recent files, folders and a browsable folder tree on the left; a floating Liquid Glass toolbar on top; a detailed EXIF/IPTC inspector on the right; and a thumbnail strip along the bottom. Switch between English, Simplified Chinese, and Traditional Chinese in Settings — see the [Chinese README](README.zh-CN.md) for the Simplified Chinese interface.
+
 ## Highlights
 
 - **Native by design** — macOS 13+, Apple Silicon and Intel, Retina-aware, dark-first interface with Liquid Glass toolbar pills.
