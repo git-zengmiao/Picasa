@@ -16,7 +16,7 @@ use objc2_app_kit::{
     NSCellImagePosition, NSColor, NSFont, NSFontWeightMedium, NSFontWeightSemibold, NSImage,
     NSScrollView, NSScrollerStyle, NSTextField, NSView,
 };
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{MainThreadMarker, NSEdgeInsets, NSPoint, NSRect, NSSize, NSString};
 
 use crate::config::{Language, Preferences};
 use crate::platform::imageio::is_browsable_image;
@@ -66,7 +66,6 @@ pub const SIDEBAR_TAG_BASE: isize = 30_000;
 
 const ROW_H: f64 = 27.0;
 const PAD_X: f64 = 8.0;
-const TOP_PAD: f64 = 8.0;
 /// 文件夹树最多渲染行数，避免超大目录把侧栏拖慢。
 const MAX_TREE_ROWS: usize = 400;
 
@@ -598,7 +597,8 @@ pub fn build_sidebar(
         doc,
         rows: Vec::new(),
         rendered: 0,
-        y: TOP_PAD + top_inset,
+        // 与右侧「图片信息」头部共用 top_inset 基准，保证两侧初始行齐平。
+        y: top_inset,
         width,
         lang: prefs.language,
     };
@@ -753,7 +753,21 @@ pub fn build_sidebar(
     scroll.setAutohidesScrollers(true);
     scroll.setScrollerStyle(NSScrollerStyle::Overlay);
     scroll.setDrawsBackground(false);
+    // 一体顶栏下 AppKit 会按透明标题栏自动补一段顶部 content inset，
+    // 把侧栏首行额外下推约 38pt；留白已由 top_inset 精确控制，这里关掉自动调整。
+    scroll.setAutomaticallyAdjustsContentInsets(false);
+    let no_insets = NSEdgeInsets {
+        top: 0.0,
+        left: 0.0,
+        bottom: 0.0,
+        right: 0.0,
+    };
+    scroll.setContentInsets(no_insets);
     scroll.setDocumentView(Some(&b.doc));
+    // clipView 自身也会按安全区补内边距，显式清零，确保首行只受 top_inset 控制。
+    let clip = scroll.contentView();
+    clip.setAutomaticallyAdjustsContentInsets(false);
+    clip.setContentInsets(no_insets);
     root.addSubview(&scroll);
     scroll_to(&scroll, 0.0, 0.0);
 

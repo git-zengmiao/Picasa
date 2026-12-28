@@ -19,6 +19,7 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 use crate::config::Language;
 use crate::platform::menu::Command;
 use crate::ui::glass::glass_pill;
+use crate::ui::sidebar::SIDEBAR_WIDTH;
 
 fn tr(lang: Language, zh: &'static str, tw: &'static str, en: &'static str) -> &'static str {
     match lang {
@@ -28,8 +29,12 @@ fn tr(lang: Language, zh: &'static str, tw: &'static str, en: &'static str) -> &
     }
 }
 
-/// 工具栏高度（点）。
+/// 工具栏胶囊高度（点）。
 pub const TOOLBAR_HEIGHT: f64 = 36.0;
+/// 顶部一体条带高度（点）：透明标题栏下交通灯与工具栏胶囊同排，不另占系统标题栏。
+pub const TOP_BAR_HEIGHT: f64 = 40.0;
+/// 左上角交通灯预留宽度（点）：左侧胶囊从该位置起排，避免与红黄绿按钮重叠。
+pub const TRAFFIC_LIGHT_INSET: f64 = 92.0;
 /// 工具栏距窗口边缘的留白（点）。
 pub const TOOLBAR_MARGIN: f64 = 10.0;
 
@@ -188,7 +193,7 @@ pub fn build_toolbar(
     let width = width.max(120.0);
     let root = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, TOOLBAR_HEIGHT)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, TOP_BAR_HEIGHT)),
     );
 
     let sidebar = [icon_toggle(
@@ -331,17 +336,25 @@ pub fn build_toolbar(
         x
     };
 
-    if lw + cw + rw + GROUP_GAP * 5.0 <= width {
-        place(&left, 0.0, &root, width);
+    // 侧栏可见时左侧胶囊与侧栏内容右缘对齐（留 PAD_X=8 与侧栏行一致），
+    // 类似系统侧栏标题右侧的折叠控件；侧栏隐藏时退回交通灯右侧起点。
+    let left_x = if state.sidebar {
+        (SIDEBAR_WIDTH - 8.0 - lw).max(TRAFFIC_LIGHT_INSET)
+    } else {
+        TRAFFIC_LIGHT_INSET
+    };
+
+    if left_x + lw + cw + rw + GROUP_GAP * 5.0 <= width {
+        place(&left, left_x, &root, width);
         let right_x = (width - rw).max(0.0);
         place(&right, right_x, &root, width);
-        let min_center = lw + GROUP_GAP;
+        let min_center = left_x + lw + GROUP_GAP;
         let max_center = (right_x - GROUP_GAP - cw).max(min_center);
         let center_x = ((width - cw) / 2.0).clamp(min_center, max_center);
         place(&center, center_x, &root, width);
     } else {
-        // 窄窗口：按 左→中→右 顺序排布，放不下的胶囊隐藏，避免相互覆盖。
-        let end = place(&left, 0.0, &root, width);
+        // 窄窗口：保留交通灯区域，按 左→中→右 顺序排布，放不下的胶囊隐藏，避免相互覆盖。
+        let end = place(&left, left_x, &root, width);
         let end = place(&center, end, &root, width);
         place(&right, end, &root, width);
     }

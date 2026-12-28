@@ -64,6 +64,7 @@ pub enum SettingControl {
     ThumbSize,
     ZoomSensitivity,
     AutoHideChrome,
+    /// 保留枚举位置以维持控件 tag 稳定；一体顶栏后该旧设置项不再有 UI 入口。
     FixedTitlebar,
     ShowBottomThumbnails,
     ShowHints,
@@ -881,9 +882,9 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
     ));
     p.addSubview(&checkbox(
         loc(
-            "自动隐藏标题栏与工具条",
-            "自動隱藏標題列與工具列",
-            "Auto-hide Titlebar & Toolbar",
+            "自动隐藏工具栏与面板",
+            "自動隱藏工具列與面板",
+            "Auto-hide Toolbar & Panels",
         ),
         prefs.auto_hide_chrome,
         20.0,
@@ -891,15 +892,6 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         260.0,
         target,
         SettingControl::AutoHideChrome,
-    ));
-    p.addSubview(&checkbox(
-        loc("固定标题栏", "固定標題列", "Fixed Titlebar"),
-        prefs.fixed_titlebar,
-        300.0,
-        216.0,
-        200.0,
-        target,
-        SettingControl::FixedTitlebar,
     ));
     p.addSubview(&checkbox(
         loc("显示工具栏", "顯示工具列", "Show Toolbar"),

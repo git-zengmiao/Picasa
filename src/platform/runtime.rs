@@ -22,7 +22,7 @@ use objc2_app_kit::{
     NSPasteboardItem, NSPasteboardTypeFileURL, NSPopUpButton, NSRunningApplication, NSScreen,
     NSScrollView, NSSlider, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSTextField,
     NSTrackingArea, NSTrackingAreaOptions, NSView, NSViewBoundsDidChangeNotification, NSWindow,
-    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask,
+    NSWindowDelegate, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGContext, CGImage, CGInterpolationQuality};
@@ -70,7 +70,7 @@ use crate::ui::thumbnail_bar::{
     THUMB_TAG_BASE, ThumbCache, ThumbKey, apply_thumbnail, bar_button_side, bar_height, bar_item_x,
     bar_step, build_bar, sync_bar_buttons, thumbnail_size_px, visible_index_range,
 };
-use crate::ui::toolbar::{TOOLBAR_HEIGHT, TOOLBAR_MARGIN, ToolbarState, build_toolbar};
+use crate::ui::toolbar::{TOP_BAR_HEIGHT, ToolbarState, build_toolbar};
 
 static LAUNCH_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 static LAUNCH_PIN: OnceLock<bool> = OnceLock::new();
@@ -1796,12 +1796,17 @@ impl PicasaAppDelegate {
                 NSWindowStyleMask::Titled
                     | NSWindowStyleMask::Closable
                     | NSWindowStyleMask::Miniaturizable
-                    | NSWindowStyleMask::Resizable,
+                    | NSWindowStyleMask::Resizable
+                    | NSWindowStyleMask::FullSizeContentView,
                 NSBackingStoreType::Buffered,
                 false,
             )
         };
         unsafe { window.setReleasedWhenClosed(false) };
+        // 邮件式一体顶栏：内容延伸到窗口顶部，交通灯悬浮在左上角与工具栏胶囊同排；
+        // 标题仍保留给 Window 菜单与辅助功能，但不在界面上显示。
+        window.setTitlebarAppearsTransparent(true);
+        window.setTitleVisibility(NSWindowTitleVisibility::Hidden);
         window.setTitle(&NSString::from_str("Picasa"));
         window.setDelegate(Some(ProtocolObject::from_ref(self)));
         // 不启用系统背景拖窗：在图片上拖拽用于平移图片，画布空白处的窗口移动由鼠标事件自行处理，
@@ -2405,9 +2410,7 @@ impl PicasaAppDelegate {
         let toolbar_visible =
             chrome_visible && prefs.show_toolbar && !slideshow_active && !immersive;
         if let Some(win) = self.ivars().runtime.borrow().window.as_ref() {
-            win.setTitlebarAppearsTransparent(
-                !prefs.fixed_titlebar && !chrome_visible && !slideshow_active,
-            );
+            win.setTitlebarAppearsTransparent(true);
         }
         let panel_visible = (info_visible || prefs.tags_panel_visible)
             && info.is_some()
@@ -2429,9 +2432,10 @@ impl PicasaAppDelegate {
         let canvas_w = (w - left - right).max(1.0);
         let canvas_h = (h - bar_h).max(1.0);
         let top_inset = if toolbar_visible {
-            TOOLBAR_HEIGHT + TOOLBAR_MARGIN * 2.0 + 6.0
+            TOP_BAR_HEIGHT + 6.0
         } else {
-            12.0
+            // 工具栏隐藏时仍为左上角交通灯留出安全区。
+            36.0
         };
         // 右侧边栏开启时，提示卡片固定到其底部并常驻显示；否则悬浮在画布左下角淡入淡出。
         let hints_enabled = hints_visible
@@ -2613,8 +2617,8 @@ impl PicasaAppDelegate {
             let sig = hasher.finish();
             if toolbar_visible {
                 let frame = NSRect::new(
-                    NSPoint::new(0.0, h - TOOLBAR_MARGIN - TOOLBAR_HEIGHT),
-                    NSSize::new(w, TOOLBAR_HEIGHT),
+                    NSPoint::new(0.0, h - TOP_BAR_HEIGHT),
+                    NSSize::new(w, TOP_BAR_HEIGHT),
                 );
                 if sig != self.ivars().toolbar_sig.get()
                     || self.ivars().toolbar_view.borrow().is_none()
@@ -4509,11 +4513,7 @@ impl PicasaAppDelegate {
                         rt.prefs.auto_hide_chrome = v;
                     }
                 }
-                SettingControl::FixedTitlebar => {
-                    if let Some(v) = checkbox() {
-                        rt.prefs.fixed_titlebar = v;
-                    }
-                }
+                SettingControl::FixedTitlebar => {}
                 SettingControl::ShowBottomThumbnails => {
                     if let Some(v) = checkbox() {
                         rt.prefs.show_bottom_thumbnails = v;
