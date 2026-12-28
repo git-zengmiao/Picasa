@@ -41,7 +41,7 @@ use crate::domain::edit::{
     move_crop, resize_crop, view_to_image,
 };
 use crate::domain::image_info::ColorTag;
-use crate::domain::shortcuts::{Action, KeyCombo, default_shortcuts};
+use crate::domain::shortcuts::{Action, KeyCombo, default_shortcuts, key_name};
 use crate::domain::sort::SortKey;
 use crate::domain::zoom::{Rect, ZoomMode};
 use crate::error::PicasaError;
@@ -57,7 +57,9 @@ use crate::ui::info_panel::{
 };
 use crate::ui::ocr::{build_ocr_toast, build_ocr_window};
 use crate::ui::scroll::scroll_to;
-use crate::ui::settings::{SETTING_TAG_BASE, SettingControl, build_settings_window};
+use crate::ui::settings::{
+    HotkeyRecorder, SETTING_TAG_BASE, SettingControl, build_settings_window,
+};
 use crate::ui::shimmer::{ShimmerView, build_shimmer};
 use crate::ui::sidebar::{
     SIDEBAR_TAG_BASE, SIDEBAR_WIDTH, SidebarAction, build_sidebar, default_tree_root,
@@ -4622,13 +4624,15 @@ impl PicasaAppDelegate {
                     }
                 }
                 SettingControl::GlobalPinShortcut => {
-                    if let Some(s) = text() {
-                        let combo = s.trim().to_owned();
-                        if hotkey::register(&combo) {
-                            rt.prefs.global_pin_shortcut = combo;
-                        } else {
-                            invalid_hotkey = true;
-                        }
+                    // 组合键由录制器按键生成（或一键清除为空），不再从文本框解析。
+                    let combo = sender
+                        .downcast_ref::<HotkeyRecorder>()
+                        .map(|r| r.combo())
+                        .unwrap_or_default();
+                    if hotkey::register(&combo) {
+                        rt.prefs.global_pin_shortcut = combo;
+                    } else {
+                        invalid_hotkey = true;
                     }
                 }
                 SettingControl::PinTextFont => {
@@ -4687,10 +4691,20 @@ impl PicasaAppDelegate {
             }
         }
         if invalid_hotkey {
+            if let Some(recorder) = sender.downcast_ref::<HotkeyRecorder>() {
+                let saved = self
+                    .ivars()
+                    .runtime
+                    .borrow()
+                    .prefs
+                    .global_pin_shortcut
+                    .clone();
+                recorder.set_combo(&saved);
+            }
             self.show_error(self.ui_text(
-                "快捷键注册失败：请使用「修饰键+字母」形式且未被系统占用",
-                "快捷鍵註冊失敗：請使用「修飾鍵+字母」形式且未被系統佔用",
-                "Hotkey registration failed: use a free \"modifier+letter\" combination",
+                "快捷键注册失败：请换一组未被系统占用的「修饰键+按键」",
+                "快捷鍵註冊失敗：請換一組未被系統佔用的「修飾鍵+按鍵」",
+                "Hotkey registration failed: try another free \"modifier+key\" combination",
             ));
         }
         if matches!(control, SettingControl::Theme) {
@@ -6364,33 +6378,6 @@ fn default_combo(action: Action) -> &'static str {
         .find(|(a, _)| *a == action)
         .map(|(_, c)| c)
         .unwrap_or("")
-}
-
-fn key_name(chars: &str, code: u16) -> String {
-    // 方向键 / Home / End / PageUp / PageDown：优先使用虚拟键码，避免被
-    // charactersIgnoringModifiers 返回的私有区 Unicode 字符抢先匹配成单字符。
-    match code {
-        123 => return "Left".into(),
-        124 => return "Right".into(),
-        125 => return "Down".into(),
-        126 => return "Up".into(),
-        115 => return "Home".into(),
-        119 => return "End".into(),
-        116 => return "PageUp".into(),
-        121 => return "PageDown".into(),
-        53 => return "Esc".into(),
-        51 => return "Backspace".into(),
-        _ => {}
-    }
-    match chars {
-        "\u{1b}" => "Esc".into(),
-        "\r" | "\u{3}" => "Return".into(),
-        "\u{7f}" => "Backspace".into(),
-        "\t" => "Tab".into(),
-        " " => "Space".into(),
-        other if other.chars().count() == 1 => other.to_ascii_lowercase(),
-        _ => chars.trim().to_owned(),
-    }
 }
 
 /// 语言枚举转哈希用编码。

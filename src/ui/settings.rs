@@ -1,17 +1,28 @@
 //! 偏好设置窗口：通用 / 看图 / 鼠标与翻页 / 贴图与 AI / 快捷键。
 
+use std::cell::{Cell, RefCell};
+use std::ptr::{NonNull, null_mut};
+
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{AnyThread, MainThreadOnly};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSBackingStoreType, NSButton, NSButtonType, NSControl, NSControlStateValueOff,
-    NSControlStateValueOn, NSPopUpButton, NSSlider, NSTabView, NSTabViewItem, NSTextField, NSView,
-    NSWindow, NSWindowStyleMask,
+    NSBackgroundColorAttributeName, NSBackingStoreType, NSBezelStyle, NSButton, NSButtonType,
+    NSColor, NSControl, NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask,
+    NSEventModifierFlags, NSEventType, NSFont, NSFontAttributeName, NSFontWeightMedium,
+    NSForegroundColorAttributeName, NSImage, NSImageScaling, NSPopUpButton, NSSlider, NSTabView,
+    NSTabViewItem, NSTextField, NSView, NSWindow, NSWindowStyleMask,
 };
-use objc2_foundation::{MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSAttributedStringKey, NSDictionary, NSMutableAttributedString,
+    NSObjectProtocol, NSPoint, NSRange, NSRect, NSSize, NSString,
+};
 
 use crate::config::{Language, Preferences};
+use crate::domain::shortcuts::{KeyCombo, key_name};
 use crate::domain::zoom::ZoomMode;
+use crate::platform::hotkey;
 use crate::platform::menu::Command;
 
 pub const SETTING_TAG_BASE: isize = 20_000;
@@ -175,6 +186,273 @@ fn bind(view: &NSView, target: &AnyObject, control: SettingControl) {
             control_view.setTag(control.tag());
         }
     }
+}
+
+/// 全局热键录制控件：点击后由用户按键生成组合键，而不是手工键入文本。
+///
+/// 录制期间通过本地事件监视器在菜单加速键派发之前截获按键，仅接受 Carbon
+/// 全局热键支持的「修饰键 + 主键」组合；Esc 取消，点击其他位置自动退出录制。
+pub struct HotkeyRecorderIvars {
+    recording: Cell<bool>,
+    combo: RefCell<String>,
+    monitor: RefCell<Option<Retained<AnyObject>>>,
+    recording_hint: RefCell<String>,
+    empty_hint: RefCell<String>,
+}
+
+impl Drop for HotkeyRecorderIvars {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.monitor.take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+    }
+}
+
+define_class!(
+    #[unsafe(super = NSButton)]
+    #[thread_kind = MainThreadOnly]
+    #[name = "PicasaHotkeyRecorder"]
+    #[ivars = HotkeyRecorderIvars]
+    pub struct HotkeyRecorder;
+
+    unsafe impl NSObjectProtocol for HotkeyRecorder {}
+
+    impl HotkeyRecorder {
+        // 不调用 super：NSButton 的常规 click 不触发 action，
+        // 只有录制成功或一键清除时才由本类主动发送 settingChanged:。
+        #[unsafe(method(mouseDown:))]
+        fn mouse_down(&self, _event: &NSEvent) {
+            self.begin_recording();
+        }
+
+        #[unsafe(method(mouseUp:))]
+        fn mouse_up(&self, _event: &NSEvent) {}
+
+        #[unsafe(method(clearHotkey:))]
+        fn clear_hotkey(&self, _sender: Option<&AnyObject>) {
+            self.commit(String::new());
+        }
+    }
+);
+
+impl HotkeyRecorder {
+    pub fn new(
+        frame: NSRect,
+        combo: &str,
+        recording_hint: &str,
+        empty_hint: &str,
+        target: &AnyObject,
+    ) -> Retained<Self> {
+        let mtm = MainThreadMarker::new().unwrap();
+        let this = Self::alloc(mtm).set_ivars(HotkeyRecorderIvars {
+            recording: Cell::new(false),
+            combo: RefCell::new(combo.to_owned()),
+            monitor: RefCell::new(None),
+            recording_hint: RefCell::new(recording_hint.to_owned()),
+            empty_hint: RefCell::new(empty_hint.to_owned()),
+        });
+        let this: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        this.setButtonType(NSButtonType::MomentaryChange);
+        this.setBezelStyle(NSBezelStyle::Push);
+        bind(&this, target, SettingControl::GlobalPinShortcut);
+        this.update_title();
+        this
+    }
+
+    /// 当前已录制的组合键描述（空字符串表示未设置）。
+    pub fn combo(&self) -> String {
+        self.ivars().combo.borrow().clone()
+    }
+
+    /// 仅更新显示，用于系统热键注册失败时回滚到已保存值。
+    pub fn set_combo(&self, combo: &str) {
+        *self.ivars().combo.borrow_mut() = combo.to_owned();
+        self.update_title();
+    }
+
+    fn begin_recording(&self) {
+        self.stop_recording();
+        self.ivars().recording.set(true);
+        self.setBezelColor(Some(&NSColor::controlAccentColor()));
+        self.update_title();
+        let ptr = NonNull::from(self);
+        let block = RcBlock::new(move |event: NonNull<NSEvent>| -> *mut NSEvent {
+            let raw = event.as_ptr();
+            let consumed = unsafe { ptr.as_ref().handle_event(event.as_ref()) };
+            if consumed { null_mut() } else { raw }
+        });
+        let mask = NSEventMask::KeyDown | NSEventMask::LeftMouseDown;
+        let monitor =
+            unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
+        *self.ivars().monitor.borrow_mut() = monitor;
+    }
+
+    fn stop_recording(&self) {
+        self.ivars().recording.set(false);
+        if let Some(monitor) = self.ivars().monitor.borrow_mut().take() {
+            unsafe { NSEvent::removeMonitor(&monitor) };
+        }
+        self.setBezelColor(None);
+        self.update_title();
+    }
+
+    /// 返回 true 表示事件已被录制器消费，不再继续派发。
+    fn handle_event(&self, event: &NSEvent) -> bool {
+        if !self.ivars().recording.get() {
+            return false;
+        }
+        match event.r#type() {
+            NSEventType::KeyDown => {
+                if event.keyCode() == 53 {
+                    self.stop_recording(); // Esc 取消录制
+                    return true;
+                }
+                if let Some(chars) = event.charactersIgnoringModifiers() {
+                    let flags = event.modifierFlags();
+                    let combo = KeyCombo {
+                        key: key_name(&chars.to_string(), event.keyCode()),
+                        cmd: flags.contains(NSEventModifierFlags::Command),
+                        alt: flags.contains(NSEventModifierFlags::Option),
+                        ctrl: flags.contains(NSEventModifierFlags::Control),
+                        shift: flags.contains(NSEventModifierFlags::Shift),
+                    };
+                    if hotkey::validate_combo(&combo) {
+                        self.commit(combo.canonical());
+                    }
+                }
+                // 录制期间吞掉所有按键，避免触发菜单命令或误切图。
+                true
+            }
+            NSEventType::LeftMouseDown => {
+                let mtm = MainThreadMarker::new().unwrap();
+                let inside = event.window(mtm).is_some_and(|_| {
+                    let p = self.convertPoint_fromView(event.locationInWindow(), None);
+                    let b = self.bounds();
+                    p.x >= b.origin.x
+                        && p.x <= b.origin.x + b.size.width
+                        && p.y >= b.origin.y
+                        && p.y <= b.origin.y + b.size.height
+                });
+                if !inside {
+                    self.stop_recording();
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn commit(&self, combo: String) {
+        self.stop_recording();
+        *self.ivars().combo.borrow_mut() = combo;
+        self.update_title();
+        // 显式传入已绑定的 target/action（action 为 NULL 时 AppKit 不会发送消息）。
+        let action = self.action();
+        let target = self.target();
+        unsafe { self.sendAction_to(action, target.as_deref()) };
+    }
+
+    fn update_title(&self) {
+        let text = if self.ivars().recording.get() {
+            return self.set_attributed_title(&self.ivars().recording_hint.borrow(), false);
+        } else {
+            let combo = self.ivars().combo.borrow();
+            if combo.is_empty() {
+                return self.set_attributed_title(&self.ivars().empty_hint.borrow(), false);
+            }
+            combo.clone()
+        };
+        self.set_attributed_title(&text, true);
+    }
+
+    fn set_attributed_title(&self, text: &str, keycaps: bool) {
+        let title = build_keycap_title(text, keycaps, &self.ivars().empty_hint.borrow());
+        self.setAttributedTitle(&title);
+    }
+}
+
+/// 把组合键描述渲染为带浅灰底色的键帽序列；提示文案使用次要标签色。
+fn build_keycap_title(
+    text: &str,
+    keycaps: bool,
+    empty_hint: &str,
+) -> Retained<NSMutableAttributedString> {
+    let font = NSFont::systemFontOfSize_weight(12.0, unsafe { NSFontWeightMedium });
+    let font_key: &'static NSAttributedStringKey = unsafe { NSFontAttributeName };
+    let bg_key: &'static NSAttributedStringKey = unsafe { NSBackgroundColorAttributeName };
+    let fg_key: &'static NSAttributedStringKey = unsafe { NSForegroundColorAttributeName };
+    let plain_attrs = NSDictionary::from_slices(
+        &[font_key, fg_key],
+        &[
+            &*font as &AnyObject,
+            &*NSColor::secondaryLabelColor() as &AnyObject,
+        ],
+    );
+    let cap_attrs = NSDictionary::from_slices(
+        &[font_key, bg_key, fg_key],
+        &[
+            &*font as &AnyObject,
+            &*NSColor::quaternaryLabelColor() as &AnyObject,
+            &*NSColor::labelColor() as &AnyObject,
+        ],
+    );
+    let title = NSMutableAttributedString::new();
+    if keycaps {
+        let caps = KeyCombo::parse(text).keycaps();
+        for (i, cap) in caps.iter().enumerate() {
+            if i > 0 {
+                append_styled_run(&title, " ", &plain_attrs);
+            }
+            append_styled_run(&title, &format!(" {cap} "), &cap_attrs);
+        }
+    } else {
+        let hint = if text.is_empty() { empty_hint } else { text };
+        append_styled_run(&title, hint, &plain_attrs);
+    }
+    title
+}
+
+fn append_styled_run(
+    target: &NSMutableAttributedString,
+    text: &str,
+    attrs: &NSDictionary<NSAttributedStringKey, AnyObject>,
+) {
+    let ns = NSString::from_str(text);
+    let run = NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &ns);
+    unsafe { run.addAttributes_range(attrs, NSRange::new(0, ns.length())) };
+    target.appendAttributedString(&run);
+}
+
+/// 一键清除按钮：SF Symbol 圆形 ×，点击后清空录制器并同步注销全局热键。
+fn clear_hotkey_button(
+    recorder: &HotkeyRecorder,
+    description: &str,
+    x: f64,
+    y: f64,
+) -> Retained<NSButton> {
+    let mtm = MainThreadMarker::new().unwrap();
+    let btn = NSButton::initWithFrame(
+        NSButton::alloc(mtm),
+        NSRect::new(NSPoint::new(x, y), NSSize::new(24.0, 28.0)),
+    );
+    btn.setButtonType(NSButtonType::MomentaryChange);
+    btn.setBordered(false);
+    if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        &NSString::from_str("xmark.circle.fill"),
+        Some(&NSString::from_str(description)),
+    ) {
+        btn.setImage(Some(&image));
+        btn.setImageScaling(NSImageScaling::ScaleProportionallyUpOrDown);
+        btn.setContentTintColor(Some(&NSColor::tertiaryLabelColor()));
+    } else {
+        btn.setTitle(&NSString::from_str("×"));
+        btn.setFont(Some(&NSFont::systemFontOfSize(15.0)));
+    }
+    unsafe {
+        btn.setTarget(Some(recorder.as_ref()));
+        btn.setAction(Some(objc2::sel!(clearHotkey:)));
+    }
+    btn
 }
 
 fn label(text: &str, x: f64, y: f64, w: f64) -> Retained<NSTextField> {
@@ -1096,13 +1374,27 @@ pub fn build_settings_window(prefs: &Preferences, target: &AnyObject) -> Retaine
         262.0,
         150.0,
     ));
-    p.addSubview(&text_field(
+    let recorder = HotkeyRecorder::new(
+        NSRect::new(NSPoint::new(190.0, 256.0), NSSize::new(206.0, 30.0)),
         &prefs.global_pin_shortcut,
-        190.0,
-        260.0,
-        200.0,
+        loc(
+            "请按「修饰键+按键」…",
+            "請按「修飾鍵+按鍵」…",
+            "Press modifier + key…",
+        ),
+        loc("点击录制", "點擊錄製", "Click to record"),
         target,
-        SettingControl::GlobalPinShortcut,
+    );
+    p.addSubview(&recorder);
+    p.addSubview(&clear_hotkey_button(
+        &recorder,
+        loc(
+            "清除全局贴图快捷键",
+            "清除全域貼圖快捷鍵",
+            "Clear global pin shortcut",
+        ),
+        398.0,
+        257.0,
     ));
     p.addSubview(&label(
         loc("文本转贴图设置", "文字轉貼圖設定", "Text to Pin"),

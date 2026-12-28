@@ -171,6 +171,12 @@ fn key_code(key: &str) -> Option<UInt32> {
     Some(code)
 }
 
+/// 该组合键能否注册为全局热键：键码受 Carbon 映射支持，且至少带一个修饰键
+/// （避免无修饰键的单键全局劫持键盘输入）。供快捷键录制控件提前校验。
+pub fn validate_combo(combo: &KeyCombo) -> bool {
+    key_code(&combo.key).is_some() && (combo.cmd || combo.shift || combo.alt || combo.ctrl)
+}
+
 /// 按快捷键描述注册全局热键；返回是否成功。空字符串表示注销当前热键。
 pub fn register(text: &str) -> bool {
     if text.trim().is_empty() {
@@ -178,9 +184,11 @@ pub fn register(text: &str) -> bool {
         return true;
     }
     let combo = KeyCombo::parse(text);
-    let Some(code) = key_code(&combo.key) else {
+    if !validate_combo(&combo) {
         return false;
-    };
+    }
+    // validate_combo 已保证 key_code 可映射，这里只做一次取值。
+    let code = key_code(&combo.key).expect("validated key code");
     let mut mods = 0;
     if combo.cmd {
         mods |= CMD_KEY;
@@ -193,10 +201,6 @@ pub fn register(text: &str) -> bool {
     }
     if combo.ctrl {
         mods |= CONTROL_KEY;
-    }
-    // 不允许无修饰键的单键，避免全局劫持键盘输入。
-    if mods == 0 {
-        return false;
     }
     if !HANDLER_INSTALLED.swap(true, Ordering::AcqRel) {
         let spec = EventTypeSpec {
@@ -278,5 +282,13 @@ mod tests {
         let combo = KeyCombo::parse("N");
         assert_eq!(key_code(&combo.key), Some(0x2d));
         assert!(!combo.cmd && !combo.alt && !combo.ctrl && !combo.shift);
+    }
+
+    #[test]
+    fn validate_combo_requires_modifier_and_supported_key() {
+        assert!(!validate_combo(&KeyCombo::parse("N")));
+        assert!(!validate_combo(&KeyCombo::parse("Option+F13")));
+        assert!(validate_combo(&KeyCombo::parse("Option+Command+N")));
+        assert!(validate_combo(&KeyCombo::parse("Shift+Return")));
     }
 }

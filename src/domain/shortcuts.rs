@@ -336,6 +336,98 @@ impl KeyCombo {
             && self.ctrl == ctrl
             && self.shift == shift
     }
+
+    /// 按配置文件的规范拼写生成组合键描述（Control / Option / Shift / Command + 主键）。
+    /// 与 `config::normalize_shortcut_spelling` 的术语保持一致，回存配置不会来回改写。
+    pub fn canonical(&self) -> String {
+        let mut parts = Vec::with_capacity(5);
+        if self.ctrl {
+            parts.push("Control");
+        }
+        if self.alt {
+            parts.push("Option");
+        }
+        if self.shift {
+            parts.push("Shift");
+        }
+        if self.cmd {
+            parts.push("Command");
+        }
+        // 单字母键统一大写，与默认配置 "Option+Command+N" 的拼写保持一致。
+        let key = if self.key.chars().count() == 1 {
+            self.key.to_ascii_uppercase()
+        } else {
+            self.key.clone()
+        };
+        parts.push(&key);
+        parts.join("+")
+    }
+
+    /// macOS 键帽符号序列（⌃ ⌥ ⇧ ⌘ + 主键），用于快捷键录制按钮展示。
+    pub fn keycaps(&self) -> Vec<String> {
+        let mut caps = Vec::with_capacity(5);
+        if self.ctrl {
+            caps.push("⌃".to_owned());
+        }
+        if self.alt {
+            caps.push("⌥".to_owned());
+        }
+        if self.shift {
+            caps.push("⇧".to_owned());
+        }
+        if self.cmd {
+            caps.push("⌘".to_owned());
+        }
+        caps.push(display_key(&self.key));
+        caps
+    }
+}
+
+/// 把 `NSEvent` 的 `charactersIgnoringModifiers` / `keyCode` 归一化成配置里的键名。
+/// 方向键、功能键等优先使用虚拟键码，避免私有区 Unicode 字符误匹配。
+pub fn key_name(chars: &str, code: u16) -> String {
+    match code {
+        123 => return "Left".into(),
+        124 => return "Right".into(),
+        125 => return "Down".into(),
+        126 => return "Up".into(),
+        115 => return "Home".into(),
+        119 => return "End".into(),
+        116 => return "PageUp".into(),
+        121 => return "PageDown".into(),
+        53 => return "Esc".into(),
+        51 => return "Backspace".into(),
+        _ => {}
+    }
+    match chars {
+        "\u{1b}" => "Esc".into(),
+        "\r" | "\u{3}" => "Return".into(),
+        "\u{7f}" => "Backspace".into(),
+        "\t" => "Tab".into(),
+        " " => "Space".into(),
+        other if other.chars().count() == 1 => other.to_ascii_lowercase(),
+        _ => chars.trim().to_owned(),
+    }
+}
+
+fn display_key(key: &str) -> String {
+    match key {
+        "Esc" => "Esc".to_owned(),
+        "Return" => "↵".to_owned(),
+        "Backspace" => "⌫".to_owned(),
+        "Tab" => "⇥".to_owned(),
+        "Space" => "Space".to_owned(),
+        "Left" => "←".to_owned(),
+        "Right" => "→".to_owned(),
+        "Up" => "↑".to_owned(),
+        "Down" => "↓".to_owned(),
+        "Home" => "↖".to_owned(),
+        "End" => "↘".to_owned(),
+        "PageUp" => "⇞".to_owned(),
+        "PageDown" => "⇟".to_owned(),
+        other if other.chars().count() == 1 => other.to_ascii_uppercase(),
+        other => other.to_owned(),
+    }
 }
 
 fn normalize_key(key: &str) -> String {
@@ -370,5 +462,33 @@ mod tests {
         for (a, _) in default_shortcuts() {
             assert!(Action::from_str(a.as_str()).is_some());
         }
+    }
+
+    #[test]
+    fn key_name_prefers_virtual_key_code_for_special_keys() {
+        assert_eq!(key_name("\u{f702}", 123), "Left");
+        assert_eq!(key_name("\u{1b}", 53), "Esc");
+        assert_eq!(key_name("\r", 36), "Return");
+        assert_eq!(key_name("N", 45), "n");
+        assert_eq!(key_name(" ", 49), "Space");
+    }
+
+    #[test]
+    fn canonical_and_keycaps_roundtrip() {
+        let combo = KeyCombo::parse("Option+Command+N");
+        assert_eq!(combo.canonical(), "Option+Command+N");
+        assert_eq!(combo.keycaps(), ["⌥", "⌘", "N"]);
+        assert_eq!(KeyCombo::parse(&combo.canonical()), combo);
+
+        let all = KeyCombo {
+            key: "Space".into(),
+            cmd: true,
+            alt: true,
+            ctrl: true,
+            shift: true,
+        };
+        assert_eq!(all.canonical(), "Control+Option+Shift+Command+Space");
+        assert_eq!(all.keycaps(), ["⌃", "⌥", "⇧", "⌘", "Space"]);
+        assert_eq!(KeyCombo::parse(&all.canonical()), all);
     }
 }
